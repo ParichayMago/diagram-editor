@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QUndoCommand
 
-from diagram_editor.items import ArrowItem, BoxItem
+from diagram_editor.items import ArrowItem, BoxItem, RegionItem
 
 if TYPE_CHECKING:
     from diagram_editor.scene import DiagramScene
@@ -25,6 +25,10 @@ NAMING_MERGE_ID = 1
 
 def describe_box(box: BoxItem) -> str:
     return f"“{box.name}”" if box.name else "untitled box"
+
+
+def describe_region(region: RegionItem) -> str:
+    return f"“{region.name}”" if region.name else "untitled region"
 
 
 class AddBoxCommand(QUndoCommand):
@@ -53,6 +57,50 @@ class AddBoxCommand(QUndoCommand):
         return False
 
 
+class AddRegionCommand(QUndoCommand):
+    def __init__(self, scene: DiagramScene, region: RegionItem, naming: bool = False) -> None:
+        super().__init__("Add region")
+        self.scene = scene
+        self.region = region
+        # True while the region was created for typing its name straight away.
+        self._naming = naming
+
+    def redo(self) -> None:
+        self.scene._insert_region(self.region)
+
+    def undo(self) -> None:
+        self.scene._detach_region(self.region)
+
+    def id(self) -> int:
+        return NAMING_MERGE_ID
+
+    def mergeWith(self, other: QUndoCommand) -> bool:
+        if self._naming and isinstance(other, RenameCommand) and other.item is self.region:
+            self._naming = False
+            self.setText(f"Add region {describe_region(self.region)}")
+            return True
+        return False
+
+
+class RegionMembersCommand(QUndoCommand):
+    """Change which boxes a region frames. It must keep at least one."""
+
+    def __init__(
+        self, scene: DiagramScene, region: RegionItem, after: list[BoxItem], text: str
+    ) -> None:
+        super().__init__(text)
+        self.scene = scene
+        self.region = region
+        self.before = list(region.members)
+        self.after = list(after)
+
+    def redo(self) -> None:
+        self.scene._set_region_members(self.region, self.after)
+
+    def undo(self) -> None:
+        self.scene._set_region_members(self.region, self.before)
+
+
 class AddArrowCommand(QUndoCommand):
     def __init__(self, scene: DiagramScene, arrow: ArrowItem) -> None:
         super().__init__("Add arrow")
@@ -67,13 +115,37 @@ class AddArrowCommand(QUndoCommand):
 
 
 class DeleteCommand(QUndoCommand):
-    """Delete boxes and arrows, including every arrow attached to a deleted box."""
+    """Delete boxes, arrows and regions.
+
+    Every arrow attached to a deleted box goes too. Deleting a region leaves its
+    boxes; deleting boxes takes them out of their regions, and a region left
+    with no boxes goes as well.
+    """
 
     def __init__(
-        self, scene: DiagramScene, boxes: list[BoxItem], arrows: list[ArrowItem]
+        self,
+        scene: DiagramScene,
+        boxes: list[BoxItem],
+        arrows: list[ArrowItem],
+        regions: list[RegionItem] | None = None,
     ) -> None:
         super().__init__()
         self.scene = scene
+        gone = set(boxes)
+        region_order = scene.regions()
+        touched = [r for r in region_order if gone & set(r.members)]
+        removed = set(regions or [])
+        removed.update(r for r in touched if set(r.members) <= gone)
+        self.regions = sorted(removed, key=region_order.index)
+        self.region_indices = [region_order.index(r) for r in self.regions]
+        # Regions that stay but lose boxes, with the boxes they had.
+        self.shrinking = [
+            (r, list(r.members), [b for b in r.members if b not in gone])
+            for r in touched
+            if r not in removed
+        ]
+        # Regions that go keep their boxes, so undo can frame them again.
+        self.removed_members = [list(r.members) for r in self.regions]
         all_arrows = set(arrows)
         for box in boxes:
             all_arrows.update(box.arrows)
@@ -83,16 +155,24 @@ class DeleteCommand(QUndoCommand):
         self.arrows = sorted(all_arrows, key=arrow_order.index)
         self.box_indices = [box_order.index(b) for b in self.boxes]
         self.arrow_indices = [arrow_order.index(a) for a in self.arrows]
-        if len(self.boxes) == 1 and not set(arrows) - set(self.boxes[0].arrows):
+        explicit = len(regions or [])
+        if len(self.boxes) == 1 and not set(arrows) - set(self.boxes[0].arrows) and not explicit:
             self.setText(f"Delete {describe_box(self.boxes[0])}")
-        elif not self.boxes and len(self.arrows) == 1:
+        elif not self.boxes and not self.arrows and len(self.regions) == 1:
+            self.setText(f"Delete region {describe_region(self.regions[0])}")
+        elif not self.boxes and not self.regions and len(self.arrows) == 1:
             self.setText("Delete arrow")
         else:
-            self.setText(f"Delete {len(self.boxes) + len(self.arrows)} items")
+            count = len(self.boxes) + len(self.arrows) + explicit
+            self.setText(f"Delete {count} items")
 
     def redo(self) -> None:
         for arrow in reversed(self.arrows):
             self.scene._detach_arrow(arrow)
+        for region, _, after in self.shrinking:
+            self.scene._set_region_members(region, after)
+        for region in reversed(self.regions):
+            self.scene._detach_region(region)
         for box in reversed(self.boxes):
             self.scene._detach_box(box)
 
@@ -101,30 +181,50 @@ class DeleteCommand(QUndoCommand):
         # original order exactly.
         for box, index in zip(self.boxes, self.box_indices):
             self.scene._insert_box(box, index)
+        for region, members, index in zip(self.regions, self.removed_members, self.region_indices):
+            region.members = list(members)
+            self.scene._insert_region(region, index)
+        for region, before, _ in self.shrinking:
+            self.scene._set_region_members(region, before)
         for arrow, index in zip(self.arrows, self.arrow_indices):
             self.scene._insert_arrow(arrow, index)
         self.scene.clearSelection()
-        for item in [*self.boxes, *self.arrows]:
+        for item in [*self.boxes, *self.arrows, *self.regions]:
             item.setSelected(True)
 
 
 class MoveCommand(QUndoCommand):
-    def __init__(self, moves: dict[BoxItem, tuple[QPointF, QPointF]]) -> None:
-        """``moves`` maps each box to its (old, new) position."""
-        if len(moves) == 1:
-            text = f"Move {describe_box(next(iter(moves)))}"
-        else:
-            text = f"Move {len(moves)} boxes"
+    def __init__(
+        self,
+        moves: dict[BoxItem, tuple[QPointF, QPointF]],
+        routes: dict[ArrowItem, tuple[list[QPointF], list[QPointF]]] | None = None,
+        text: str | None = None,
+    ) -> None:
+        """``moves`` maps each box to its (old, new) position; ``routes`` maps
+        arrows that move along with them to their (old, new) waypoints."""
+        if text is None:
+            if len(moves) == 1:
+                text = f"Move {describe_box(next(iter(moves)))}"
+            else:
+                text = f"Move {len(moves)} boxes"
         super().__init__(text)
         self.moves = {box: (QPointF(old), QPointF(new)) for box, (old, new) in moves.items()}
+        self.routes = {
+            arrow: ([QPointF(p) for p in old], [QPointF(p) for p in new])
+            for arrow, (old, new) in (routes or {}).items()
+        }
 
     def redo(self) -> None:
         for box, (_, new) in self.moves.items():
             box.setPos(new)
+        for arrow, (_, new) in self.routes.items():
+            arrow.set_waypoints(new)
 
     def undo(self) -> None:
         for box, (old, _) in self.moves.items():
             box.setPos(old)
+        for arrow, (old, _) in self.routes.items():
+            arrow.set_waypoints(old)
 
 
 class PinCommand(QUndoCommand):
@@ -234,7 +334,11 @@ class RenameCommand(QUndoCommand):
     """Change a box's name or an arrow's label."""
 
     def __init__(self, item: BoxItem | ArrowItem, before: str, after: str) -> None:
-        super().__init__("Rename box" if isinstance(item, BoxItem) else "Edit arrow label")
+        super().__init__(
+            "Rename box" if isinstance(item, BoxItem)
+            else "Rename region" if isinstance(item, RegionItem)
+            else "Edit arrow label"
+        )
         self.item = item
         self.before = before
         self.after = after

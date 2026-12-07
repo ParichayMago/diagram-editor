@@ -33,6 +33,19 @@ BOX_BORDER = QColor("#4a5568")
 PINNED_FILL = QColor("#fff7dc")
 PINNED_BORDER = QColor("#b7791f")
 PIN_HEAD_RADIUS = 4.5
+
+# A region: a frame around some boxes, with a name on a bar along its top.
+REGION_PADDING = 22.0
+# A frame is this much larger for each level of regions inside it.
+REGION_NESTING_STEP = 16.0
+REGION_TITLE_HEIGHT = 28.0
+# How wide the border is where the frame can be grabbed.
+REGION_BORDER_GRAB = 10.0
+REGION_CORNER_RADIUS = 10.0
+REGION_FILL = QColor(43, 108, 176, 20)
+REGION_TITLE_FILL = QColor(43, 108, 176, 48)
+REGION_BORDER = QColor("#5b7fa8")
+REGION_TITLE_TEXT = QColor("#2c4a6e")
 SELECTION_COLOR = QColor("#2b6cb0")
 ARROW_COLOR = QColor("#4a5568")
 PLACEHOLDER_COLOR = QColor("#a0aec0")
@@ -226,6 +239,8 @@ class BoxItem(QGraphicsItem):
             | QGraphicsItem.ItemSendsGeometryChanges
         )
         self.arrows: list[ArrowItem] = []
+        # The regions this box belongs to; they keep their frames around it.
+        self.regions: list[RegionItem] = []
         self._drop_highlight = False
         self._pinned = False
         self._rect = QRectF(
@@ -281,6 +296,8 @@ class BoxItem(QGraphicsItem):
         self.label.setPos(-text_rect.width() / 2, -text_rect.height() / 2)
         for arrow in self.arrows:
             arrow.update_path()
+        for region in self.regions:
+            region.refit()
 
     def boundingRect(self) -> QRectF:
         return self._rect.adjusted(-2, -2, 2, 2)
@@ -333,7 +350,164 @@ class BoxItem(QGraphicsItem):
         if change == QGraphicsItem.ItemPositionHasChanged:
             for arrow in self.arrows:
                 arrow.update_path()
+            for region in self.regions:
+                region.refit()
         return super().itemChange(change, value)
+
+
+class RegionItem(QGraphicsItem):
+    """A named frame drawn around a group of boxes, such as a team or a network zone.
+
+    The frame always fits its boxes, so it follows them when they move or grow.
+    Dragging the frame by its border or title bar moves all its boxes; the
+    inside is left clickable for what lies in it. A region that holds all the
+    boxes of another, and more, is drawn larger so the frames don't merge.
+    """
+
+    def __init__(self, boxes: list[BoxItem], name: str = "") -> None:
+        super().__init__()
+        self.members: list[BoxItem] = list(boxes)
+        self._rect = QRectF()
+        self._drag: tuple[QPointF, dict, dict] | None = None
+        self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setZValue(-2)
+        self.label = EditableLabel(self, self)
+        font = self.label.font()
+        font.setBold(True)
+        self.label.setFont(font)
+        self.label.setDefaultTextColor(REGION_TITLE_TEXT)
+        self.label.setPlainText(name)
+        self.label.document().contentsChanged.connect(self.refit)
+        self.refit()
+
+    @property
+    def name(self) -> str:
+        return self.label.toPlainText()
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self.label.setPlainText(value)
+
+    def frame(self) -> QRectF:
+        """The frame, in scene coordinates."""
+        return QRectF(self._rect)
+
+    def start_editing(self) -> None:
+        self.label.start_editing()
+
+    def _nesting_height(self) -> int:
+        scene = self.scene()
+        return scene.nesting_height(self) if hasattr(scene, "nesting_height") else 0
+
+    def refit(self) -> None:
+        """Fit the frame around the boxes, and the name inside the frame's title bar."""
+        if not self.members:
+            rect = QRectF()
+        else:
+            around = QRectF()
+            for box in self.members:
+                around = around.united(box.scene_rect())
+            levels = self._nesting_height()
+            pad = REGION_PADDING + REGION_NESTING_STEP * levels
+            # Room above for this frame's title bar and, in each level inside it, another.
+            top = pad + REGION_TITLE_HEIGHT + levels * (REGION_TITLE_HEIGHT - REGION_NESTING_STEP + 4)
+            rect = around.adjusted(-pad, -top, pad, pad)
+        text = self.label.boundingRect()
+        rect.setWidth(max(rect.width(), text.width() + 24.0) if self.members else 0.0)
+        if rect != self._rect:
+            self.prepareGeometryChange()
+            self._rect = rect
+        self.label.setPos(
+            rect.left() + 8.0, rect.top() + (REGION_TITLE_HEIGHT - text.height()) / 2
+        )
+        self.update()
+
+    def boundingRect(self) -> QRectF:
+        return self._rect.adjusted(-2, -2, 2, 2)
+
+    def shape(self) -> QPainterPath:
+        outer = QPainterPath()
+        outer.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        inner = QPainterPath()
+        inner.addRect(
+            self._rect.adjusted(
+                REGION_BORDER_GRAB, REGION_TITLE_HEIGHT, -REGION_BORDER_GRAB, -REGION_BORDER_GRAB
+            )
+        )
+        return outer.subtracted(inner)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.Antialiasing)
+        selected = self.isSelected()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(REGION_FILL))
+        painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        bar = QPainterPath()
+        bar.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        clip = QPainterPath()
+        clip.addRect(
+            QRectF(self._rect.left(), self._rect.top(), self._rect.width(), REGION_TITLE_HEIGHT)
+        )
+        painter.setBrush(QBrush(REGION_TITLE_FILL))
+        painter.drawPath(bar.intersected(clip))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(
+            QPen(SELECTION_COLOR, 2.5) if selected else QPen(REGION_BORDER, 1.5, Qt.DashLine)
+        )
+        painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        if not self.name and not self.label.is_editing():
+            painter.setPen(PLACEHOLDER_COLOR)
+            title = QRectF(
+                self._rect.left() + 10, self._rect.top(), self._rect.width() - 20, REGION_TITLE_HEIGHT
+            )
+            painter.drawText(title, Qt.AlignVCenter | Qt.AlignLeft, "Region")
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        if event.button() != Qt.LeftButton:
+            return
+        event.accept()
+        routes = {
+            arrow: [QPointF(p) for p in arrow.waypoints]
+            for box in self.members
+            for arrow in box.arrows
+            if arrow.waypoints and arrow.source in self.members and arrow.target in self.members
+        }
+        self._drag = (
+            event.scenePos(),
+            {box: QPointF(box.pos()) for box in self.members},
+            routes,
+        )
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is None:
+            super().mouseMoveEvent(event)
+            return
+        start, positions, routes = self._drag
+        delta = event.scenePos() - start
+        for box, pos in positions.items():
+            box.setPos(pos + delta)
+        for arrow, points in routes.items():
+            arrow.set_waypoints(p + delta for p in points)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is None:
+            super().mouseReleaseEvent(event)
+            return
+        _, positions, routes = self._drag
+        self._drag = None
+        scene = self.scene()
+        if hasattr(scene, "region_dragged"):
+            scene.region_dragged(self, positions, routes)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.start_editing()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 def clamp_label_position(position: float) -> float:

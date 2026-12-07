@@ -191,12 +191,33 @@ class MainWindow(QMainWindow):
         stack.indexChanged.connect(self._refresh_pin_action)
         self._refresh_pin_action()
 
+        self.group_action = QAction("&Group into Region", self)
+        self.group_action.setShortcut(QKeySequence("Ctrl+G"))
+        self.group_action.triggered.connect(self.scene.group_selected)
+        self.add_to_region_action = QAction("&Add to Selected Region", self)
+        self.add_to_region_action.triggered.connect(self.scene.add_selected_to_region)
+        self.remove_from_region_action = QAction("&Remove from Region", self)
+        self.remove_from_region_action.triggered.connect(self.scene.remove_selected_from_regions)
+        self.group_action.setToolTip(
+            "Frame the selected boxes in a region you can name and drag (Ctrl+G)"
+        )
+        self.add_to_region_action.setToolTip(
+            "Add the selected boxes to the selected region (select a region's frame and the boxes)"
+        )
+        self.scene.selectionChanged.connect(self._refresh_region_actions)
+        stack.indexChanged.connect(self._refresh_region_actions)
+        self._refresh_region_actions()
+
         menu.addAction(self.undo_action)
         menu.addAction(self.redo_action)
         menu.addSeparator()
         menu.addAction(self.delete_menu_action)
         menu.addSeparator()
         menu.addAction(self.pin_action)
+        menu.addSeparator()
+        menu.addAction(self.group_action)
+        menu.addAction(self.add_to_region_action)
+        menu.addAction(self.remove_from_region_action)
         menu.addAction(self.layout_action)
         direction_menu = menu.addMenu("Layout &Direction")
         for action in self.layout_direction_actions.values():
@@ -210,6 +231,11 @@ class MainWindow(QMainWindow):
         self.pin_action.setToolTip(
             f"{verb} the selected boxes: Layout leaves pinned boxes where they are (Ctrl+P)"
         )
+
+    def _refresh_region_actions(self, *_args) -> None:
+        self.group_action.setEnabled(bool(self.scene.selected_boxes()))
+        self.add_to_region_action.setEnabled(self.scene.can_add_to_region())
+        self.remove_from_region_action.setEnabled(self.scene.can_remove_from_regions())
 
     def _show_layout_direction(self, direction: str) -> None:
         self.layout_direction_actions[direction].setChecked(True)
@@ -395,6 +421,7 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
 
         toolbar.addAction(self.pin_action)
+        toolbar.addAction(self.group_action)
         toolbar.addAction(self.layout_action)
 
         toolbar.addSeparator()

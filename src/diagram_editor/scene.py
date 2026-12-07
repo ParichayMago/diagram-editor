@@ -9,13 +9,16 @@ from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene, QMenu
 from diagram_editor.commands import (
     AddArrowCommand,
     AddBoxCommand,
+    AddRegionCommand,
     DeleteCommand,
     LayoutCommand,
     MoveCommand,
     MoveLabelCommand,
     PinCommand,
     ReconnectArrowCommand,
+    RegionMembersCommand,
     RenameCommand,
+    describe_region,
 )
 from diagram_editor.items import (
     DEFAULT_LABEL_POSITION,
@@ -23,6 +26,7 @@ from diagram_editor.items import (
     ArrowItem,
     BoxItem,
     EditableLabel,
+    RegionItem,
 )
 from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM, choose_label_spots, layered_layout
 
@@ -67,6 +71,7 @@ class DiagramScene(QGraphicsScene):
         # Kept in creation order so saved files list items in a stable order.
         self._boxes: list[BoxItem] = []
         self._arrows: list[ArrowItem] = []
+        self._regions: list[RegionItem] = []
         # Every id handed out since the diagram was cleared, including boxes
         # that are deleted but could come back through undo.
         self._known_box_ids: set[str] = set()
@@ -90,6 +95,9 @@ class DiagramScene(QGraphicsScene):
 
     def arrows(self) -> list[ArrowItem]:
         return list(self._arrows)
+
+    def regions(self) -> list[RegionItem]:
+        return list(self._regions)
 
     # Undoable edits. Each pushes a command onto the undo stack.
 
@@ -158,8 +166,9 @@ class DiagramScene(QGraphicsScene):
         selected = self.selectedItems()
         boxes = [item for item in selected if isinstance(item, BoxItem)]
         arrows = [item for item in selected if isinstance(item, ArrowItem)]
-        if boxes or arrows:
-            self.push(DeleteCommand(self, boxes, arrows))
+        regions = [item for item in selected if isinstance(item, RegionItem)]
+        if boxes or arrows or regions:
+            self.push(DeleteCommand(self, boxes, arrows, regions))
 
     def move_boxes(self, positions: dict[BoxItem, QPointF]) -> None:
         moves = {
@@ -190,6 +199,108 @@ class DiagramScene(QGraphicsScene):
         boxes = self.selected_boxes()
         if boxes:
             self.set_pinned(boxes, not all(box.pinned for box in boxes))
+
+    # Regions
+
+    def add_region(
+        self, boxes: list[BoxItem], name: str = "", edit: bool = False
+    ) -> RegionItem | None:
+        """Frame ``boxes`` in a new region. Returns None if there are none."""
+        members = [box for box in self._boxes if box in set(boxes)]
+        if not members:
+            return None
+        region = RegionItem(members, name)
+        self.push(AddRegionCommand(self, region, naming=edit))
+        if edit:
+            self.clearSelection()
+            region.setSelected(True)
+            region.start_editing()
+        return region
+
+    def selected_regions(self) -> list[RegionItem]:
+        selected = set(self.selectedItems())
+        return [region for region in self._regions if region in selected]
+
+    def group_selected(self) -> RegionItem | None:
+        """Put the selected boxes in a new region and start naming it."""
+        return self.add_region(self.selected_boxes(), edit=True)
+
+    def can_add_to_region(self) -> bool:
+        regions = self.selected_regions()
+        return len(regions) == 1 and any(
+            box not in regions[0].members for box in self.selected_boxes()
+        )
+
+    def add_selected_to_region(self) -> None:
+        """Add the selected boxes to the one region that is selected too."""
+        if self.can_add_to_region():
+            region = self.selected_regions()[0]
+            boxes = [b for b in self.selected_boxes() if b not in region.members]
+            self.add_to_region(region, boxes)
+
+    def add_to_region(self, region: RegionItem, boxes: list[BoxItem]) -> None:
+        added = [box for box in self._boxes if box in set(boxes) and box not in region.members]
+        if added:
+            members = [box for box in self._boxes if box in region.members or box in added]
+            self.push(RegionMembersCommand(
+                self, region, members,
+                f"Add {len(added)} box{'es' if len(added) > 1 else ''} to {describe_region(region)}",
+            ))
+
+    def can_remove_from_regions(self) -> bool:
+        return any(box.regions for box in self.selected_boxes())
+
+    def remove_selected_from_regions(self) -> None:
+        self.remove_from_regions(self.selected_boxes())
+
+    def remove_from_regions(self, boxes: list[BoxItem]) -> None:
+        """Take boxes out of every region they are in; a region left empty is deleted."""
+        leaving = set(boxes)
+        affected = [r for r in self._regions if leaving & set(r.members)]
+        if not affected:
+            return
+        self.undo_stack.beginMacro(f"Remove {len(leaving)} box{'es' if len(leaving) > 1 else ''} from regions")
+        for region in affected:
+            kept = [box for box in region.members if box not in leaving]
+            if kept:
+                self.push(RegionMembersCommand(
+                    self, region, kept, f"Remove boxes from {describe_region(region)}"
+                ))
+            else:
+                self.push(DeleteCommand(self, [], [], [region]))
+        self.undo_stack.endMacro()
+
+    def nesting_height(self, region: RegionItem) -> int:
+        """How many levels of regions lie inside ``region``: those whose boxes are
+        all among its boxes, and fewer."""
+        mine = set(region.members)
+        inside = [
+            other for other in self._regions
+            if other is not region and set(other.members) < mine
+        ]
+        return 1 + max(map(self.nesting_height, inside)) if inside else 0
+
+    def region_at(self, pos: QPointF) -> RegionItem | None:
+        return self._owner_at(pos, RegionItem)
+
+    def region_dragged(self, region: RegionItem, before: dict, routes: dict) -> None:
+        """Record a region the user finished dragging; its boxes are already in place."""
+        moves = {
+            box: (old, box.pos()) for box, old in before.items() if box.pos() != old
+        }
+        # The drag has been recorded here, so the scene doesn't record it again as boxes moving.
+        self._press_positions = None
+        if moves:
+            delta = next(iter(moves.values()))[1] - next(iter(moves.values()))[0]
+            self.push(MoveCommand(
+                moves,
+                {arrow: (old, [p + delta for p in old]) for arrow, old in routes.items()},
+                f"Move region {describe_region(region)}",
+            ))
+
+    def _refit_regions(self) -> None:
+        for region in self._regions:
+            region.refit()
 
     @property
     def layout_direction(self) -> str:
@@ -397,6 +508,8 @@ class DiagramScene(QGraphicsScene):
         self.commit_editing()
         for arrow in list(self._arrows):
             self._detach_arrow(arrow)
+        for region in list(self._regions):
+            self._detach_region(region)
         for box in list(self._boxes):
             self._detach_box(box)
         self.undo_stack.clear()
@@ -418,8 +531,33 @@ class DiagramScene(QGraphicsScene):
         self._known_box_ids.add(box.box_id)
         self.addItem(box)
 
+    def _insert_region(self, region: RegionItem, index: int | None = None) -> None:
+        self._regions.insert(len(self._regions) if index is None else index, region)
+        for box in region.members:
+            box.regions.append(region)
+        self.addItem(region)
+        self._refit_regions()
+
+    def _detach_region(self, region: RegionItem) -> None:
+        for box in region.members:
+            box.regions.remove(region)
+        self._regions.remove(region)
+        self.removeItem(region)
+        self._refit_regions()
+
+    def _set_region_members(self, region: RegionItem, members: list[BoxItem]) -> None:
+        for box in region.members:
+            if box not in members:
+                box.regions.remove(region)
+        for box in members:
+            if box not in region.members:
+                box.regions.append(region)
+        region.members = list(members)
+        self._refit_regions()
+
     def _detach_box(self, box: BoxItem) -> None:
         assert not box.arrows, "detach a box's arrows before the box"
+        assert not box.regions, "detach a box's regions before the box"
         self._boxes.remove(box)
         self.removeItem(box)
 
@@ -542,16 +680,30 @@ class DiagramScene(QGraphicsScene):
 
     def contextMenuEvent(self, event) -> None:
         box = self.box_at(event.scenePos())
-        if box is None:
+        region = self.region_at(event.scenePos()) if box is None else None
+        if box is None and region is None:
             super().contextMenuEvent(event)
             return
-        if not box.isSelected():
+        item = box or region
+        if not item.isSelected():
             self.clearSelection()
-            box.setSelected(True)
+            item.setSelected(True)
         menu = QMenu()
-        pin = menu.addAction(self.pin_verb())
-        if menu.exec(event.screenPos()) is pin:
-            self.toggle_pin_selected()
+        if box is not None:
+            actions = {
+                menu.addAction(self.pin_verb()): self.toggle_pin_selected,
+                menu.addAction("Group into Region"): self.group_selected,
+            }
+            if self.can_remove_from_regions():
+                actions[menu.addAction("Remove from Region")] = self.remove_selected_from_regions
+        else:
+            actions = {
+                menu.addAction("Rename Region"): region.start_editing,
+                menu.addAction("Delete Region"): self.delete_selected,
+            }
+        chosen = menu.exec(event.screenPos())
+        if chosen in actions:
+            actions[chosen]()
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -560,6 +712,7 @@ class DiagramScene(QGraphicsScene):
             and self._mode == Mode.SELECT
             and self.box_at(event.scenePos()) is None
             and self.arrow_at(event.scenePos()) is None
+            and self.region_at(event.scenePos()) is None
         ):
             self.add_box(event.scenePos(), edit=True)
             event.accept()

@@ -17,7 +17,9 @@ the label is in the middle (0.5), so older files and diffs stay unchanged.
 ``layout_direction`` ("top-to-bottom") says which way Layout runs; it is left
 out for the default, left to right. ``route`` lists the points an arrow bends through, as set by Layout; it is left
 out for straight arrows. A box that Layout must leave where it is has
-``"pinned": true``; it is left out for boxes that aren't pinned. Box ids are kept across saves, and items
+``"pinned": true``; it is left out for boxes that aren't pinned. ``regions`` lists
+the named frames drawn around groups of boxes, each as ``{"name": ..., "boxes":
+[box ids]}``; it is left out when there are none. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -53,6 +55,15 @@ def to_dict(scene: DiagramScene) -> dict[str, Any]:
     }
     if scene.layout_direction != LEFT_TO_RIGHT:
         data["layout_direction"] = scene.layout_direction
+    if scene.regions():
+        order = scene.boxes()
+        data["regions"] = [
+            {
+                "name": region.name,
+                "boxes": [box.box_id for box in order if box in region.members],
+            }
+            for region in scene.regions()
+        ]
     return data
 
 
@@ -99,13 +110,15 @@ def to_json(data: dict[str, Any]) -> str:
         if "layout_direction" in data
         else ""
     )
+    regions = f',\n  "regions": {items("regions")}' if data.get("regions") else ""
     return (
         "{\n"
         f'  "format": {dump(data["format"])},\n'
         f'  "version": {dump(data["version"])},\n'
         f"{direction}"
         f'  "boxes": {items("boxes")},\n'
-        f'  "arrows": {items("arrows")}\n'
+        f'  "arrows": {items("arrows")}'
+        f"{regions}\n"
         "}\n"
     )
 
@@ -155,6 +168,24 @@ def validate(data: Any) -> None:
         _require(
             isinstance(box.get("pinned", False), bool), f'{where} has a "pinned" that is not true or false.'
         )
+
+    regions = data.get("regions", [])
+    _require(isinstance(regions, list), '"regions" must be a list.')
+    for i, region in enumerate(regions, start=1):
+        where = f"Region {i}"
+        _require(isinstance(region, dict), f"{where} is not an object.")
+        _require(isinstance(region.get("name", ""), str), f"{where} has a name that is not text.")
+        members = region.get("boxes")
+        _require(
+            isinstance(members, list) and len(members) > 0,
+            f'{where} has no boxes; "boxes" must list at least one box id.',
+        )
+        for box_id in members:
+            _require(
+                isinstance(box_id, str) and box_id in ids,
+                f'{where} lists a box that does not exist ("{box_id}").',
+            )
+        _require(len(set(members)) == len(members), f"{where} lists a box more than once.")
 
     for i, arrow in enumerate(arrows, start=1):
         where = f"Arrow {i}"
@@ -209,6 +240,8 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
         )
         if added is not None and arrow.get("route"):
             added.set_waypoints(QPointF(x, y) for x, y in arrow["route"])
+    for region in data.get("regions", []):
+        scene.add_region([by_id[box_id] for box_id in region["boxes"]], region.get("name", ""))
     # Opening a file is not an edit; it starts a fresh history.
     scene.undo_stack.clear()
 
