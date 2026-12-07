@@ -111,6 +111,9 @@ class DiagramScene(QGraphicsScene):
         target.arrows.append(arrow)
         self.addItem(arrow)
         self._arrows.append(arrow)
+        partner = arrow.reverse()
+        if partner is not None:
+            partner.update_path()
         self.mark_changed()
         return arrow
 
@@ -122,6 +125,9 @@ class DiagramScene(QGraphicsScene):
             self._arrows.remove(arrow)
         if arrow.scene() is self:
             self.removeItem(arrow)
+        partner = arrow.reverse()
+        if partner is not None:
+            partner.update_path()
         self.mark_changed()
 
     def remove_box(self, box: BoxItem) -> None:

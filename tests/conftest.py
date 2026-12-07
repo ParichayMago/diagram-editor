@@ -3,9 +3,30 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
-from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from PySide6.QtCore import QEvent, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from diagram_editor.app import MainWindow  # noqa: E402
+
+
+def double_click(widget, point) -> None:
+    """Double-click the way a real mouse does: press, release, double-click, release.
+
+    QTest.mouseDClick sends only the double-click event, which leaves the
+    scene's mouse grab in place and hides bugs that depend on the full sequence.
+    """
+    local = QPointF(point)
+    global_pos = QPointF(widget.mapToGlobal(point))
+    sequence = [
+        (QEvent.MouseButtonPress, Qt.LeftButton),
+        (QEvent.MouseButtonRelease, Qt.NoButton),
+        (QEvent.MouseButtonDblClick, Qt.LeftButton),
+        (QEvent.MouseButtonRelease, Qt.NoButton),
+    ]
+    for kind, buttons in sequence:
+        event = QMouseEvent(kind, local, global_pos, Qt.LeftButton, buttons, Qt.NoModifier)
+        QApplication.sendEvent(widget, event)
 
 
 def stub_dialogs(win):

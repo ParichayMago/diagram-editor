@@ -4,6 +4,8 @@ from PySide6.QtTest import QTest
 
 from diagram_editor.scene import Mode
 
+from conftest import double_click
+
 
 def vp_point(window, scene_pos: QPointF) -> QPoint:
     return window.view.mapFromScene(scene_pos)
@@ -24,7 +26,7 @@ def test_double_click_canvas_creates_box_and_typing_names_it(window, qtbot):
     scene = window.scene
     viewport = window.view.viewport()
     pos = window.view.visible_center()
-    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, pos))
+    double_click(viewport, vp_point(window, pos))
     assert len(scene.boxes()) == 1
     box = scene.boxes()[0]
     assert box.label.is_editing()
@@ -39,7 +41,7 @@ def test_double_click_box_renames_it(window):
     scene = window.scene
     box = scene.add_box(window.view.visible_center(), "old")
     viewport = window.view.viewport()
-    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, box.pos()))
+    double_click(viewport, vp_point(window, box.pos()))
     assert len(scene.boxes()) == 1
     assert box.label.is_editing()
     QTest.keyClicks(viewport, "new")
@@ -115,7 +117,7 @@ def test_double_click_arrow_edits_its_label(window):
     arrow = scene.add_arrow(a, b)
     viewport = window.view.viewport()
 
-    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, center))
+    double_click(viewport, vp_point(window, center))
     assert len(scene.boxes()) == 2
     assert arrow.label.is_editing()
     QTest.keyClicks(viewport, "POST /orders")
@@ -127,7 +129,7 @@ def test_double_click_arrow_edits_its_label(window):
     label_rect = arrow.label.sceneBoundingRect()
     off_line = QPointF(label_rect.left() + 4, label_rect.top() + 3)
     assert not arrow.path().contains(off_line)
-    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, off_line))
+    double_click(viewport, vp_point(window, off_line))
     assert arrow.label.is_editing()
     QTest.keyClicks(viewport, "order.created")
     QTest.keyClick(viewport, Qt.Key_Escape)

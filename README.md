@@ -21,7 +21,7 @@ python3 -m venv .venv
 - **Rename**: double-click a box. Enter or Esc finishes.
 - **Label an arrow** with what travels over it (`POST /orders`, `order.created`): double-click the arrow. The label sits at the arrow's midpoint and follows it; clear the text to remove it.
 - **Move**: drag a box. Drag on empty canvas to select several, then drag them together.
-- **Connect**: Shift-drag from one box to another, or switch to *Connect* mode (C) and drag. Esc goes back to *Select*.
+- **Connect**: Shift-drag from one box to another, or switch to *Connect* mode (C) and drag. Esc goes back to *Select*. Arrows going both ways between two boxes are drawn side by side, each with its own label.
 - **Delete**: select boxes or arrows and press Delete. Deleting a box removes its arrows.
 - **Zoom**: Ctrl+scroll wheel, Ctrl+= / Ctrl+- / Ctrl+0.
 - **Files**: *File* menu or Ctrl+N (new), Ctrl+O (open), Ctrl+S (save), Ctrl+Shift+S (save as). You're asked before unsaved changes are thrown away.

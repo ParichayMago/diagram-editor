@@ -36,6 +36,9 @@ PLACEHOLDER_COLOR = QColor("#a0aec0")
 ARROW_HEAD_LENGTH = 12.0
 ARROW_HEAD_WIDTH = 9.0
 ARROW_CLICK_WIDTH = 10.0
+# How far each arrow of a two-way pair sits from the line between the boxes.
+ARROW_PAIR_OFFSET = 12.0
+ARROW_PAIR_LABEL_GAP = 3.0
 ARROW_LABEL_FILL = QColor("#f7f8fa")
 ARROW_LABEL_BORDER = QColor("#e2e8f0")
 ARROW_LABEL_TEXT = QColor("#2d3748")
@@ -212,6 +215,27 @@ def boundary_point(rect: QRectF, toward: QPointF) -> QPointF:
     return QPointF(center.x() + dx * scale, center.y() + dy * scale)
 
 
+def exit_point(rect: QRectF, origin: QPointF, direction: QPointF) -> QPointF:
+    """Where the ray from ``origin`` (inside ``rect``) along ``direction`` leaves it."""
+    dx, dy = direction.x(), direction.y()
+    if dx > 0:
+        t_x = (rect.right() - origin.x()) / dx
+    elif dx < 0:
+        t_x = (rect.left() - origin.x()) / dx
+    else:
+        t_x = math.inf
+    if dy > 0:
+        t_y = (rect.bottom() - origin.y()) / dy
+    elif dy < 0:
+        t_y = (rect.top() - origin.y()) / dy
+    else:
+        t_y = math.inf
+    t = min(t_x, t_y)
+    if math.isinf(t):
+        return QPointF(origin)
+    return origin + direction * t
+
+
 class ArrowItem(QGraphicsPathItem):
     """A directed connection from one box to another that follows both boxes."""
 
@@ -244,15 +268,49 @@ class ArrowItem(QGraphicsPathItem):
             return QRectF()
         return self.label.mapRectToParent(self.label.boundingRect())
 
-    def endpoints(self) -> tuple[QPointF, QPointF] | None:
-        """Start and tip of the arrow in scene coordinates, or None if the boxes overlap."""
+    def reverse(self) -> ArrowItem | None:
+        """The arrow between the same two boxes going the other way, if there is one."""
+        for arrow in self.source.arrows:
+            if arrow.source is self.target and arrow.target is self.source:
+                return arrow
+        return None
+
+    def _layout(self) -> tuple[QPointF, QPointF, QPointF, float] | None:
+        """Start, tip, unit normal and sideways offset, or None if the boxes overlap.
+
+        An arrow that has a partner going the other way is shifted to one side
+        along its normal. The partner's normal points the opposite way, so the
+        two end up side by side instead of on top of each other.
+        """
         source_rect = self.source.scene_rect()
         target_rect = self.target.scene_rect()
         if source_rect.intersects(target_rect):
             return None
-        start = boundary_point(source_rect, target_rect.center())
-        end = boundary_point(target_rect, source_rect.center())
-        return start, end
+        line = QLineF(source_rect.center(), target_rect.center())
+        length = line.length()
+        if length == 0:
+            return None
+        unit = QPointF(line.dx() / length, line.dy() / length)
+        normal = QPointF(-unit.y(), unit.x())
+        offset = 0.0
+        if self.reverse() is not None:
+            # Keep the shifted line starting inside both boxes.
+            limit = min(
+                source_rect.width(), source_rect.height(),
+                target_rect.width(), target_rect.height(),
+            ) / 2 - 2
+            offset = max(0.0, min(ARROW_PAIR_OFFSET, limit))
+        shift = normal * offset
+        start = exit_point(source_rect, source_rect.center() + shift, unit)
+        end = exit_point(target_rect, target_rect.center() + shift, -unit)
+        return start, end, normal, offset
+
+    def endpoints(self) -> tuple[QPointF, QPointF] | None:
+        """Start and tip of the arrow in scene coordinates, or None if the boxes overlap."""
+        layout = self._layout()
+        if layout is None:
+            return None
+        return layout[0], layout[1]
 
     def update_path(self) -> None:
         path = QPainterPath()
@@ -283,17 +341,26 @@ class ArrowItem(QGraphicsPathItem):
         self._place_label()
 
     def _place_label(self) -> None:
-        points = self.endpoints()
-        if points is None:
+        layout = self._layout()
+        if layout is None:
             self.label.finish_editing()
             self.label.setVisible(False)
-        else:
-            start, end = points
-            mid = (start + end) / 2
-            text_rect = self.label.boundingRect()
-            self.prepareGeometryChange()
-            self.label.setPos(mid.x() - text_rect.width() / 2, mid.y() - text_rect.height() / 2)
-            self.label.setVisible(True)
+            self.update()
+            return
+        start, end, normal, offset = layout
+        mid = (start + end) / 2
+        text_rect = self.label.boundingRect()
+        if offset:
+            # Move the label out to this arrow's side of the pair, far enough
+            # that it can't cover the partner's line or label.
+            between = mid - normal * offset
+            half_extent = (
+                text_rect.width() * abs(normal.x()) + text_rect.height() * abs(normal.y())
+            ) / 2
+            mid = between + normal * max(offset, half_extent + ARROW_PAIR_LABEL_GAP)
+        self.prepareGeometryChange()
+        self.label.setPos(mid.x() - text_rect.width() / 2, mid.y() - text_rect.height() / 2)
+        self.label.setVisible(True)
         self.update()
 
     def boundingRect(self) -> QRectF:
