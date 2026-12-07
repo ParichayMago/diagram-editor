@@ -1,3 +1,4 @@
+import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 
@@ -104,6 +105,47 @@ def test_connect_mode_drag_connects_and_drop_on_canvas_does_nothing(window):
     QTest.keyClick(window.view.viewport(), Qt.Key_Escape)
     assert scene.mode == Mode.SELECT
     assert window.select_action.isChecked()
+
+
+def test_double_click_arrow_edits_its_label(window):
+    scene = window.scene
+    center = window.view.visible_center()
+    a = scene.add_box(center + QPointF(-200, 0), "api")
+    b = scene.add_box(center + QPointF(200, 0), "orders")
+    arrow = scene.add_arrow(a, b)
+    viewport = window.view.viewport()
+
+    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, center))
+    assert len(scene.boxes()) == 2
+    assert arrow.label.is_editing()
+    QTest.keyClicks(viewport, "POST /orders")
+    QTest.keyClick(viewport, Qt.Key_Return)
+    assert arrow.text == "POST /orders"
+    assert not arrow.label.is_editing()
+
+    # Double-clicking the label text, away from the line itself, edits it again.
+    label_rect = arrow.label.sceneBoundingRect()
+    off_line = QPointF(label_rect.left() + 4, label_rect.top() + 3)
+    assert not arrow.path().contains(off_line)
+    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, vp_point(window, off_line))
+    assert arrow.label.is_editing()
+    QTest.keyClicks(viewport, "order.created")
+    QTest.keyClick(viewport, Qt.Key_Escape)
+    assert arrow.text == "order.created"
+    assert len(scene.boxes()) == 2
+
+
+def test_label_moves_with_arrow_when_box_is_dragged(window):
+    scene = window.scene
+    center = window.view.visible_center()
+    a = scene.add_box(center + QPointF(-200, 0), "api")
+    b = scene.add_box(center + QPointF(200, 0), "orders")
+    arrow = scene.add_arrow(a, b, "POST /orders")
+    drag(window, b.pos(), b.pos() + QPointF(0, 200))
+    start, end = arrow.endpoints()
+    mid = (start + end) / 2
+    assert arrow.label.sceneBoundingRect().center().y() == pytest.approx(mid.y(), abs=0.5)
+    assert arrow.label.sceneBoundingRect().center().x() == pytest.approx(mid.x(), abs=0.5)
 
 
 def test_add_box_action_does_not_stack_boxes(window):

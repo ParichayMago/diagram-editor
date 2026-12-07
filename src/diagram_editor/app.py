@@ -132,8 +132,8 @@ class MainWindow(QMainWindow):
             hint = "Connect: drag from one box to another. Esc or C to go back to Select."
         else:
             hint = (
-                "Double-click the canvas to add a box, double-click a box to rename it, "
-                "Shift-drag between boxes to connect them."
+                "Double-click the canvas to add a box, double-click a box or arrow to "
+                "label it, Shift-drag between boxes to connect them."
             )
         self.statusBar().showMessage(hint)
 

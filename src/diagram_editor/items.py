@@ -36,14 +36,17 @@ PLACEHOLDER_COLOR = QColor("#a0aec0")
 ARROW_HEAD_LENGTH = 12.0
 ARROW_HEAD_WIDTH = 9.0
 ARROW_CLICK_WIDTH = 10.0
+ARROW_LABEL_FILL = QColor("#f7f8fa")
+ARROW_LABEL_BORDER = QColor("#e2e8f0")
+ARROW_LABEL_TEXT = QColor("#2d3748")
 
 
-class BoxLabel(QGraphicsTextItem):
-    """The editable name shown inside a box."""
+class EditableLabel(QGraphicsTextItem):
+    """Text owned by a box or arrow that is edited in place."""
 
-    def __init__(self, box: BoxItem) -> None:
-        super().__init__(box)
-        self._box = box
+    def __init__(self, owner: QGraphicsItem) -> None:
+        super().__init__(owner)
+        self._owner = owner
         self._stop_editing_state()
 
     def is_editing(self) -> bool:
@@ -56,7 +59,7 @@ class BoxLabel(QGraphicsTextItem):
         cursor = self.textCursor()
         cursor.select(QTextCursor.Document)
         self.setTextCursor(cursor)
-        self._box.update()
+        self._owner.update()
 
     def finish_editing(self) -> None:
         if not self.is_editing():
@@ -66,11 +69,11 @@ class BoxLabel(QGraphicsTextItem):
         cursor.clearSelection()
         self.setTextCursor(cursor)
         self.clearFocus()
-        self._box.update()
+        self._owner.update()
 
     def _stop_editing_state(self) -> None:
         self.setTextInteractionFlags(Qt.NoTextInteraction)
-        # Let clicks and drags fall through to the box while not editing.
+        # Let clicks and drags fall through to the owner while not editing.
         self.setAcceptedMouseButtons(Qt.NoButton)
 
     def focusOutEvent(self, event) -> None:
@@ -83,6 +86,17 @@ class BoxLabel(QGraphicsTextItem):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class ArrowLabel(EditableLabel):
+    """What travels over an arrow, drawn on a backing so the line doesn't cross the text."""
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        if self.toPlainText() or self.is_editing():
+            painter.setPen(QPen(ARROW_LABEL_BORDER, 1))
+            painter.setBrush(QBrush(ARROW_LABEL_FILL))
+            painter.drawRoundedRect(self.boundingRect().adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        super().paint(painter, option, widget)
 
 
 class BoxItem(QGraphicsItem):
@@ -99,7 +113,7 @@ class BoxItem(QGraphicsItem):
         self._rect = QRectF(
             -BOX_MIN_WIDTH / 2, -BOX_MIN_HEIGHT / 2, BOX_MIN_WIDTH, BOX_MIN_HEIGHT
         )
-        self.label = BoxLabel(self)
+        self.label = EditableLabel(self)
         self.label.setPlainText(name)
         self.label.document().contentsChanged.connect(self._relayout)
         self._relayout()
@@ -191,14 +205,34 @@ def boundary_point(rect: QRectF, toward: QPointF) -> QPointF:
 class ArrowItem(QGraphicsPathItem):
     """A directed connection from one box to another that follows both boxes."""
 
-    def __init__(self, source: BoxItem, target: BoxItem) -> None:
+    def __init__(self, source: BoxItem, target: BoxItem, label: str = "") -> None:
         super().__init__()
         self.source = source
         self.target = target
         self.setFlag(QGraphicsItem.ItemIsSelectable)
         self.setZValue(-1)
+        self.label = ArrowLabel(self)
+        self.label.setPlainText(label)
         self._apply_style()
         self.update_path()
+        self.label.document().contentsChanged.connect(self._place_label)
+
+    @property
+    def text(self) -> str:
+        return self.label.toPlainText()
+
+    @text.setter
+    def text(self, value: str) -> None:
+        self.label.setPlainText(value)
+
+    def start_editing(self) -> None:
+        self.label.start_editing()
+
+    def label_rect(self) -> QRectF:
+        """The label's area in this item's coordinates, empty when it is hidden."""
+        if not self.label.isVisible():
+            return QRectF()
+        return self.label.mapRectToParent(self.label.boundingRect())
 
     def endpoints(self) -> tuple[QPointF, QPointF] | None:
         """Start and tip of the arrow in scene coordinates, or None if the boxes overlap."""
@@ -234,18 +268,53 @@ class ArrowItem(QGraphicsPathItem):
                         ]
                     )
                 )
+        self.prepareGeometryChange()
         self.setPath(path)
+        self._place_label()
+
+    def _place_label(self) -> None:
+        points = self.endpoints()
+        if points is None:
+            self.label.finish_editing()
+            self.label.setVisible(False)
+        else:
+            start, end = points
+            mid = (start + end) / 2
+            text_rect = self.label.boundingRect()
+            self.prepareGeometryChange()
+            self.label.setPos(mid.x() - text_rect.width() / 2, mid.y() - text_rect.height() / 2)
+            self.label.setVisible(True)
+        self.update()
+
+    def boundingRect(self) -> QRectF:
+        return super().boundingRect().united(self.label_rect())
 
     def _apply_style(self) -> None:
         color = SELECTION_COLOR if self.isSelected() else ARROW_COLOR
         width = 2.5 if self.isSelected() else 1.5
         self.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         self.setBrush(QBrush(color))
+        self.label.setDefaultTextColor(
+            SELECTION_COLOR if self.isSelected() else ARROW_LABEL_TEXT
+        )
 
     def shape(self) -> QPainterPath:
         stroker = QPainterPathStroker()
         stroker.setWidth(ARROW_CLICK_WIDTH)
-        return stroker.createStroke(self.path()) + self.path()
+        shape = stroker.createStroke(self.path()) + self.path()
+        label_rect = self.label_rect()
+        if not label_rect.isEmpty():
+            label_path = QPainterPath()
+            label_path.addRect(label_rect)
+            shape = shape.united(label_path)
+        return shape
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.start_editing()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemSelectedHasChanged:

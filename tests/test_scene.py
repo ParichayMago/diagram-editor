@@ -85,8 +85,31 @@ def test_deleting_a_box_removes_its_arrows(scene):
 def test_overlapping_boxes_hide_the_arrow(scene):
     a = scene.add_box(QPointF(0, 0), "a")
     b = scene.add_box(QPointF(300, 0), "b")
-    arrow = scene.add_arrow(a, b)
+    arrow = scene.add_arrow(a, b, "order.created")
     b.setPos(10, 5)
     assert arrow.path().isEmpty()
+    assert not arrow.label.isVisible()
     b.setPos(300, 0)
     assert not arrow.path().isEmpty()
+    assert arrow.label.isVisible()
+
+
+def test_arrow_label_stays_at_midpoint_and_is_clickable(scene):
+    a = scene.add_box(QPointF(0, 0), "api")
+    b = scene.add_box(QPointF(400, 0), "orders")
+    arrow = scene.add_arrow(a, b, "POST /orders")
+    assert arrow.text == "POST /orders"
+    for box, pos in ((a, QPointF(-250, 300)), (b, QPointF(500, -200))):
+        box.setPos(pos)
+        start, end = arrow.endpoints()
+        label_rect = arrow.label.sceneBoundingRect()
+        assert (label_rect.center() - (start + end) / 2).manhattanLength() < 1
+        assert arrow.boundingRect().contains(label_rect)
+        assert arrow.shape().contains(label_rect.topLeft() + QPointF(2, 2))
+        assert arrow.shape().contains(label_rect.center())
+
+    arrow.text = "a considerably longer label for the order events topic"
+    start, end = arrow.endpoints()
+    label_rect = arrow.label.sceneBoundingRect()
+    assert (label_rect.center() - (start + end) / 2).manhattanLength() < 1
+    assert arrow.boundingRect().contains(label_rect)

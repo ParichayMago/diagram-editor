@@ -6,7 +6,7 @@ from PySide6.QtCore import QLineF, QPointF, Qt, Signal
 from PySide6.QtGui import QPen
 from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 
-from diagram_editor.items import SELECTION_COLOR, ArrowItem, BoxItem, BoxLabel
+from diagram_editor.items import SELECTION_COLOR, ArrowItem, BoxItem, EditableLabel
 
 SCENE_EXTENT = 20000.0
 
@@ -65,13 +65,15 @@ class DiagramScene(QGraphicsScene):
             box.start_editing()
         return box
 
-    def add_arrow(self, source: BoxItem, target: BoxItem) -> ArrowItem | None:
+    def add_arrow(
+        self, source: BoxItem, target: BoxItem, label: str = ""
+    ) -> ArrowItem | None:
         """Connect two boxes. Returns None for a self-connection or a duplicate."""
         if source is target:
             return None
         if any(arrow.target is target for arrow in source.arrows if arrow.source is source):
             return None
-        arrow = ArrowItem(source, target)
+        arrow = ArrowItem(source, target, label)
         source.arrows.append(arrow)
         target.arrows.append(arrow)
         self.addItem(arrow)
@@ -100,17 +102,23 @@ class DiagramScene(QGraphicsScene):
                 self.remove_box(item)
 
     def box_at(self, pos: QPointF) -> BoxItem | None:
+        return self._owner_at(pos, BoxItem)
+
+    def arrow_at(self, pos: QPointF) -> ArrowItem | None:
+        return self._owner_at(pos, ArrowItem)
+
+    def _owner_at(self, pos: QPointF, kind: type):
         for item in self.items(pos):
-            if isinstance(item, BoxItem):
+            if isinstance(item, kind):
                 return item
             parent = item.parentItem()
-            if isinstance(parent, BoxItem):
+            if isinstance(parent, kind):
                 return parent
         return None
 
     def is_editing_text(self) -> bool:
         focus = self.focusItem()
-        return isinstance(focus, BoxLabel) and focus.is_editing()
+        return isinstance(focus, EditableLabel) and focus.is_editing()
 
     # Drawing connections
 
@@ -167,7 +175,7 @@ class DiagramScene(QGraphicsScene):
             event.button() == Qt.LeftButton
             and self._mode == Mode.SELECT
             and self.box_at(event.scenePos()) is None
-            and not any(isinstance(i, ArrowItem) for i in self.items(event.scenePos()))
+            and self.arrow_at(event.scenePos()) is None
         ):
             self.add_box(event.scenePos(), edit=True)
             event.accept()
