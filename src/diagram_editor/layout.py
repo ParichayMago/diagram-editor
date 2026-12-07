@@ -7,6 +7,9 @@ Every arrow points to a box in a later column than the one it starts from,
 except where a loop of arrows makes that impossible. To lay out a loop, the
 layout treats one arrow of it as running the other way; that arrow is counted
 in ``LayoutResult.backward_arrows`` and is drawn pointing back to the left.
+Which arrow that is follows the overall flow of the diagram: a few arrows that
+go against it, such as callbacks from the back of a platform to the front, are
+the ones turned round, and the rest of the diagram keeps its layers.
 
 Steps: break loops, put each box in the column after its latest predecessor,
 order the boxes in each column to reduce crossing arrows, then stack the boxes
@@ -67,45 +70,217 @@ def _acyclic_edges(
     """Each arrow's (left, right) pair with loops broken, plus how many arrows
     had to be turned round.
 
-    Depth-first search starting from boxes nothing points at, so a loop is
-    opened at the box furthest upstream. An arrow back to a box still being
-    explored closes a loop; it is reversed.
+    Arrows can only be part of a loop inside a group of boxes that all reach
+    each other, so each such group is put in a left-to-right order of its own
+    and the arrows running against that order are the ones turned round. The
+    order is chosen to turn as few arrows as it can, so a handful of arrows
+    going against the flow of a big diagram stay the exceptions instead of
+    deciding where everything else goes.
     """
     outgoing: list[list[int]] = [[] for _ in range(count)]
-    has_incoming = [False] * count
     for source, target in arrows:
         outgoing[source].append(target)
-        has_incoming[target] = True
 
-    roots = [i for i in range(count) if not has_incoming[i]]
-    roots += [i for i in range(count) if has_incoming[i]]
+    group = _strongly_connected(count, outgoing)
+    members: dict[int, list[int]] = {}
+    for node in range(count):
+        members.setdefault(group[node], []).append(node)
 
-    state = [0] * count  # 0 unvisited, 1 on the current path, 2 finished
-    reversed_pairs: dict[tuple[int, int], int] = {}
-    for root in roots:
-        if state[root]:
+    position = [0] * count
+    loops = [nodes for nodes in members.values() if len(nodes) > 1]
+    if loops:
+        # Every arrow of the diagram says which way the flow runs, not just the
+        # ones within a loop.
+        predecessors: list[list[int]] = [[] for _ in range(count)]
+        for source, target in arrows:
+            predecessors[target].append(source)
+        height = _flow_heights(outgoing, predecessors)
+        for nodes in loops:
+            for place, node in enumerate(_order_group(nodes, outgoing, group, height)):
+                position[node] = place
+
+    edges = []
+    turned = 0
+    for source, target in arrows:
+        if group[source] == group[target] and position[source] > position[target]:
+            edges.append((target, source))
+            turned += 1
+        else:
+            edges.append((source, target))
+    return edges, turned
+
+
+def _strongly_connected(count: int, outgoing: list[list[int]]) -> list[int]:
+    """Number each box by its group of boxes that can all reach each other (Tarjan)."""
+    index = [-1] * count
+    low = [0] * count
+    on_stack = [False] * count
+    group = [-1] * count
+    path: list[int] = []
+    counter = 0
+    groups = 0
+    for root in range(count):
+        if index[root] != -1:
             continue
-        state[root] = 1
-        stack = [(root, iter(outgoing[root]))]
-        while stack:
-            node, children = stack[-1]
+        index[root] = low[root] = counter
+        counter += 1
+        path.append(root)
+        on_stack[root] = True
+        work = [(root, iter(outgoing[root]))]
+        while work:
+            node, children = work[-1]
             for child in children:
-                if state[child] == 1:
-                    key = (node, child)
-                    reversed_pairs[key] = reversed_pairs.get(key, 0) + 1
-                elif state[child] == 0:
-                    state[child] = 1
-                    stack.append((child, iter(outgoing[child])))
+                if index[child] == -1:
+                    index[child] = low[child] = counter
+                    counter += 1
+                    path.append(child)
+                    on_stack[child] = True
+                    work.append((child, iter(outgoing[child])))
                     break
+                if on_stack[child]:
+                    low[node] = min(low[node], index[child])
             else:
-                state[node] = 2
-                stack.pop()
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == index[node]:
+                    while True:
+                        member = path.pop()
+                        on_stack[member] = False
+                        group[member] = groups
+                        if member == node:
+                            break
+                    groups += 1
+    return group
 
-    edges = [
-        (target, source) if (source, target) in reversed_pairs else (source, target)
-        for source, target in arrows
+
+FLOW_ROUNDS = 300
+MIN_TURN_COST = 0.1
+FLOW_COST_SLOPE = 0.3
+FLOW_REWEIGHT_EVERY = 20
+FLOW_BUDGET = 4_000_000
+
+# Sifting costs about the square of the group's size for every pass.
+SIFT_BUDGET = 20_000_000
+
+
+def _order_group(
+    nodes: list[int], outgoing: list[list[int]], group: list[int], flow: list[float]
+) -> list[int]:
+    """Order a group of boxes so that few arrows between them run backwards,
+    given how far downstream each box of the diagram is."""
+    local = {node: i for i, node in enumerate(nodes)}
+    arcs = [
+        (local[node], local[child])
+        for node in nodes
+        for child in outgoing[node]
+        if group[child] == group[node]
     ]
-    return edges, sum(reversed_pairs.values())
+    successors: list[list[int]] = [[] for _ in nodes]
+    predecessors: list[list[int]] = [[] for _ in nodes]
+    for source, target in arcs:
+        successors[source].append(target)
+        predecessors[target].append(source)
+    height = [flow[node] for node in nodes]
+    order = sorted(range(len(nodes)), key=lambda node: (height[node], node))
+
+    # Turning an arrow round costs more the better it fits the flow: an arrow
+    # the flow carries forward costs over 1, one running against it costs
+    # little. So when loops have to be opened, it is the arrows going against
+    # the flow of the diagram that get turned, even where turning an ordinary
+    # arrow instead would also have broken the loops and been just as few.
+    def cost(source: int, target: int) -> float:
+        return max(MIN_TURN_COST, 1 + FLOW_COST_SLOPE * (height[target] - height[source]))
+
+    out_cost = [[cost(s, t) for t in successors[s]] for s in range(len(nodes))]
+    in_cost = [[cost(s, t) for s in predecessors[t]] for t in range(len(nodes))]
+    passes = SIFT_BUDGET // (len(nodes) ** 2)
+    _sift(order, successors, predecessors, out_cost, in_cost, passes)
+    return [nodes[i] for i in order]
+
+
+def _flow_heights(
+    successors: list[list[int]], predecessors: list[list[int]]
+) -> list[float]:
+    """How far downstream each box is.
+
+    Wants every arrow to lead to a number one higher than where it starts.
+    Settles the numbers by repeatedly setting each box to the weighted average
+    of what its arrows ask for. Arrows that are far from getting what they want
+    count for less on each round, so the few arrows against the flow end up
+    ignored instead of dragging their neighbours out of place.
+    """
+    count = len(successors)
+    arcs = sum(len(s) for s in successors)
+    rounds = max(1, min(FLOW_ROUNDS, FLOW_BUDGET // max(arcs, 1)))
+    height = [0.0] * count
+    weight_in = [[1.0] * len(p) for p in predecessors]
+    weight_out = [[1.0] * len(s) for s in successors]
+    for round_number in range(rounds):
+        for node in range(count):
+            total = weight_sum = 0.0
+            for parent, weight in zip(predecessors[node], weight_in[node]):
+                total += weight * (height[parent] + 1)
+                weight_sum += weight
+            for child, weight in zip(successors[node], weight_out[node]):
+                total += weight * (height[child] - 1)
+                weight_sum += weight
+            if weight_sum:
+                height[node] = total / weight_sum
+        if round_number % FLOW_REWEIGHT_EVERY == FLOW_REWEIGHT_EVERY - 1:
+            for source in range(count):
+                for i, target in enumerate(successors[source]):
+                    miss = abs(height[target] - height[source] - 1)
+                    weight_out[source][i] = 1 / max(miss, 0.25)
+            for target in range(count):
+                for i, source in enumerate(predecessors[target]):
+                    miss = abs(height[target] - height[source] - 1)
+                    weight_in[target][i] = 1 / max(miss, 0.25)
+    return height
+
+
+def _sift(
+    order: list[int],
+    successors: list[list[int]],
+    predecessors: list[list[int]],
+    out_cost: list[list[float]],
+    in_cost: list[list[float]],
+    passes: int,
+) -> None:
+    """Move each box to the place in the order where turning round the arrows
+    that then run backwards costs least.
+
+    Repeats until a whole pass changes nothing. A box only moves when that
+    strictly helps, so the result doesn't depend on tie-breaking noise.
+    """
+    for _ in range(passes):
+        improved = False
+        for node in list(order):
+            here = order.index(node)
+            rest = order[:here] + order[here + 1 :]
+            place = {other: i for i, other in enumerate(rest)}
+            # costs[k]: what turning arrows round costs if the box goes in front
+            # of rest[k]. An arrow into the box from rest[p] runs backwards
+            # unless p < k; an arrow out of it to rest[p] runs backwards unless p >= k.
+            change = [0.0] * (len(rest) + 2)
+            baseline = 0.0
+            for parent, cost in zip(predecessors[node], in_cost[node]):
+                baseline += cost
+                change[place[parent] + 1] -= cost
+            for child, cost in zip(successors[node], out_cost[node]):
+                change[place[child] + 1] += cost
+            costs = []
+            running = baseline
+            for k in range(len(rest) + 1):
+                running += change[k]
+                costs.append(running)
+            best = min(range(len(costs)), key=lambda k: (round(costs[k], 9), k != here))
+            if round(costs[best], 9) < round(costs[here], 9):
+                order[:] = rest[:best] + [node] + rest[best:]
+                improved = True
+        if not improved:
+            break
 
 
 def _assign_layers(count: int, edges: list[tuple[int, int]]) -> list[int]:

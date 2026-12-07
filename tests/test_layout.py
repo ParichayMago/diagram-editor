@@ -311,3 +311,77 @@ def test_reconnecting_a_routed_arrow_makes_it_straight_and_undo_restores_the_rou
     assert arrow.waypoints == []
     scene.undo()
     assert arrow.waypoints == route
+
+
+TIERS = [20, 20, 40, 50, 25, 25, 20]  # edge, gateways, APIs, services, queues, workers, databases
+
+
+def platform(seed=0, callbacks=6):
+    """A 200-box platform in seven tiers. Arrows run from a tier to the next
+    (sometimes skipping one), plus a few callbacks from the back towards the front."""
+    rng = random.Random(seed)
+    tiers, start = [], 0
+    for size in TIERS:
+        tiers.append(list(range(start, start + size)))
+        start += size
+    arrows = set()
+    for upper, lower in zip(tiers, tiers[1:]):
+        for node in lower:  # everything has something pointing at it from the tier before
+            arrows.add((rng.choice(upper), node))
+        for node in upper:
+            for _ in range(2):
+                arrows.add((node, rng.choice(lower)))
+    for upper, lower in zip(tiers, tiers[2:]):
+        for _ in range(6):
+            arrows.add((rng.choice(upper), rng.choice(lower)))
+    forward = sorted(arrows)
+    rng.shuffle(forward)
+    onward: dict[int, list[int]] = {}
+    for source, target in forward:
+        onward.setdefault(source, []).append(target)
+    back = set()
+    while len(back) < callbacks:
+        # A callback answers something it was reached from, so it closes a loop.
+        target = rng.choice(tiers[0] + tiers[1] + tiers[2])
+        reached, todo = {target}, [target]
+        while todo:
+            for nxt in onward.get(todo.pop(), []):
+                if nxt not in reached:
+                    reached.add(nxt)
+                    todo.append(nxt)
+        answering = sorted(reached & set(tiers[3] + tiers[5]))
+        back.add((rng.choice(answering), target))
+    arrows = forward + sorted(back)
+    rng.shuffle(arrows)
+    return tiers, arrows, back
+
+
+@pytest.mark.parametrize("seed", range(16))
+def test_a_few_callbacks_do_not_reshape_a_tiered_platform(seed):
+    tiers, arrows, callbacks = platform(seed)
+    result = layered_layout([SIZE] * 200, arrows)
+    assert max(result.layers) + 1 == 7
+    for tier, nodes in enumerate(tiers):
+        assert {result.layers[n] for n in nodes} == {tier}
+    assert result.backward_arrows == 6
+    pointing_back = {
+        arrow for arrow in arrows if result.layers[arrow[0]] >= result.layers[arrow[1]]
+    }
+    assert pointing_back == callbacks
+
+
+def test_platform_in_the_editor_has_seven_columns(scene):
+    tiers, arrows, callbacks = platform(1)
+    boxes = [scene.add_box(QPointF(i, i), f"box-{i}") for i in range(200)]
+    for source, target in arrows:
+        scene.add_arrow(boxes[source], boxes[target], "callback" if (source, target) in callbacks else "")
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    assert len({round(box.pos().x()) for box in boxes}) == 7
+    assert notices and notices[0].startswith("6 arrows")
+    assert_no_overlap(scene)
+    for arrow in scene.arrows():
+        is_callback = arrow.text == "callback"
+        points = drawn_points(arrow)
+        assert (points[-1].x() < points[0].x()) == is_callback
