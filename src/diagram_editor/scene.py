@@ -10,6 +10,7 @@ from diagram_editor.commands import (
     AddArrowCommand,
     AddBoxCommand,
     AddRegionCommand,
+    CollapseCommand,
     DeleteCommand,
     LayoutCommand,
     MoveCommand,
@@ -17,7 +18,9 @@ from diagram_editor.commands import (
     PinCommand,
     ReconnectArrowCommand,
     RegionMembersCommand,
+    RevealCommand,
     RenameCommand,
+    describe_box,
     describe_region,
 )
 from diagram_editor.items import (
@@ -66,6 +69,8 @@ class DiagramScene(QGraphicsScene):
     notice = Signal(str)
     # The direction Layout runs in changed, by an edit, undo or opening a file.
     layout_direction_changed = Signal(str)
+    # A box was brought out of a folded region and the view should show it.
+    reveal_requested = Signal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -86,6 +91,19 @@ class DiagramScene(QGraphicsScene):
         self._next_box_number = 1
         self._press_positions: dict[BoxItem, QPointF] | None = None
         self._layout_direction = LEFT_TO_RIGHT
+        self._view = None
+
+    def attach_view(self, view) -> None:
+        """Tell the scene which view shows it, so edits that move the view can put it back on undo."""
+        self._view = view
+
+    def capture_view(self):
+        """What the user is looking at (zoom and centre), or None if no view is attached."""
+        return self._view.view_state() if self._view is not None else None
+
+    def restore_view(self, state) -> None:
+        if state is not None and self._view is not None:
+            self._view.restore_view_state(state)
 
     @property
     def mode(self) -> Mode:
@@ -328,9 +346,118 @@ class DiagramScene(QGraphicsScene):
                 f"Move region {describe_region(region)}",
             ))
 
+    def folded_away(self, region: RegionItem) -> bool:
+        """Whether ``region`` is out of sight because a folded region holds all its boxes."""
+        mine = set(region.members)
+        for other in self._regions:
+            if other is region or not other.collapsed:
+                continue
+            theirs = set(other.members)
+            if mine < theirs or (
+                mine == theirs and self._regions.index(other) < self._regions.index(region)
+            ):
+                return True
+        return False
+
+    def set_collapsed(self, regions: list[RegionItem], collapsed: bool) -> None:
+        """Fold regions to a bar with their name, or open them again; boxes stay where they are."""
+        changing = [region for region in regions if region.collapsed != collapsed]
+        if changing:
+            self.push(CollapseCommand(self, changing, collapsed))
+
+    def toggle_fold_selected(self) -> None:
+        """Fold the selected regions, or open them if they are all folded already."""
+        regions = self.selected_regions()
+        if regions:
+            self.set_collapsed(regions, not all(region.collapsed for region in regions))
+
+    def fold_verb(self) -> str:
+        regions = self.selected_regions()
+        return "Unfold Region" if regions and all(r.collapsed for r in regions) else "Fold Region"
+
+    def reveal_box(self, box: BoxItem) -> None:
+        """Unfold every folded region that hides ``box``, then select it and ask the view to show it."""
+        folded = [region for region in box.regions if region.collapsed]
+        command = None
+        if folded:
+            command = RevealCommand(self, box, folded, self.capture_view(), self.selectedItems())
+            self.push(command)
+        self.clearSelection()
+        box.setSelected(True)
+        self.reveal_requested.emit(box)
+        if command is not None:
+            command.view_after = self.capture_view()
+
+    def connection_choices(self, arrow: ArrowItem) -> list[tuple[str, object]]:
+        """What picking from the list of connections bundled with ``arrow`` can do.
+
+        Each entry is (text, action). A connection with one end hidden jumps to
+        that end; one with both ends hidden has a submenu entry per end, given as
+        (text, [(text, action), ...]).
+        """
+        choices: list = []
+        for member in arrow.bundle():
+            hidden = member.hidden_ends()
+            if len(hidden) == 1:
+                choices.append((member.describe(), lambda b=hidden[0]: self.reveal_box(b)))
+            elif hidden:
+                choices.append((
+                    member.describe(),
+                    [(f"Show {describe_box(b)}", lambda b=b: self.reveal_box(b)) for b in hidden],
+                ))
+        return choices
+
+    def show_connections(self, arrow: ArrowItem, screen_pos) -> None:
+        """Pop up every connection bundled with ``arrow``; picking one unfolds and selects its hidden service."""
+        choices = self.connection_choices(arrow)
+        if not choices:
+            return
+        menu = QMenu()
+        count = len(choices)
+        header = menu.addAction(
+            "1 connection: pick it to show it" if count == 1
+            else f"{count} connections: pick one to show its service"
+        )
+        header.setEnabled(False)
+        menu.addSeparator()
+        actions = {}
+        for text, action in choices:
+            if isinstance(action, list):
+                submenu = menu.addMenu(text)
+                for sub_text, sub_action in action:
+                    actions[submenu.addAction(sub_text)] = sub_action
+            else:
+                actions[menu.addAction(text)] = action
+        chosen = self.run_menu(menu, screen_pos)
+        if chosen in actions:
+            actions[chosen]()
+
+    def run_menu(self, menu: QMenu, screen_pos):
+        """Show ``menu`` at ``screen_pos`` and return the action picked, or None."""
+        return menu.exec(screen_pos)
+
+    def _apply_collapsed(self, regions: list[RegionItem], collapsed: bool) -> None:
+        for region in regions:
+            region._collapsed = collapsed
+        self._refit_regions()
+
     def _refit_regions(self) -> None:
+        """Show or hide boxes by which regions are folded, then fit every region."""
+        changed = []
+        for box in self._boxes:
+            hidden = box.fold_target() is not None
+            if box.isVisible() == hidden:
+                box.setVisible(not hidden)
+                changed.append(box)
         for region in self._regions:
             region.refit()
+        # Arrows to a folded region are drawn as one per pair of ends, so any
+        # change to what is folded can change another arrow's bundle.
+        stale = {arrow for box in changed for arrow in box.arrows}
+        if changed or any(region.collapsed for region in self._regions):
+            stale.update(arrow for arrow in self._arrows if arrow.is_folded())
+        for arrow in stale:
+            arrow.update_path()
 
     @property
     def layout_direction(self) -> str:
@@ -631,12 +758,11 @@ class DiagramScene(QGraphicsScene):
         self.addItem(arrow)
         self.addItem(arrow.label)
         arrow.update_path()
-        partner = arrow.reverse()
-        if partner is not None:
-            partner.update_path()
+        for other in arrow.related():
+            other.update_path()
 
     def _reattach_arrow(self, arrow: ArrowItem, end: str, box: BoxItem) -> None:
-        old_partner = arrow.reverse()
+        before = arrow.related()
         current = arrow.source if end == "source" else arrow.target
         current.arrows.remove(arrow)
         if end == "source":
@@ -644,10 +770,8 @@ class DiagramScene(QGraphicsScene):
         else:
             arrow.target = box
         box.arrows.append(arrow)
-        new_partner = arrow.reverse()
-        for item in (arrow, old_partner, new_partner):
-            if item is not None:
-                item.update_path()
+        for item in (arrow, *before, *arrow.related()):
+            item.update_path()
 
     def _detach_arrow(self, arrow: ArrowItem) -> None:
         arrow.source.arrows.remove(arrow)
@@ -655,9 +779,8 @@ class DiagramScene(QGraphicsScene):
         self._arrows.remove(arrow)
         self.removeItem(arrow.label)
         self.removeItem(arrow)
-        partner = arrow.reverse()
-        if partner is not None:
-            partner.update_path()
+        for other in arrow.related():
+            other.update_path()
 
     def box_at(self, pos: QPointF) -> BoxItem | None:
         return self._owner_at(pos, BoxItem)
@@ -759,9 +882,15 @@ class DiagramScene(QGraphicsScene):
             }
             if self.can_remove_from_regions():
                 actions[menu.addAction("Remove from Region")] = self.remove_selected_from_regions
+            for member_of in box.regions:
+                label = member_of.name or "untitled region"
+                actions[menu.addAction(f"Fold “{label}”")] = (
+                    lambda r=member_of: self.set_collapsed([r], True)
+                )
         else:
             actions = {
                 menu.addAction(self.pin_verb()): self.toggle_pin_selected,
+                menu.addAction(self.fold_verb()): self.toggle_fold_selected,
                 menu.addAction("Rename Region"): region.start_editing,
                 menu.addAction("Delete Region"): self.delete_selected,
             }

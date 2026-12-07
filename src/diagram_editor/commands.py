@@ -101,6 +101,64 @@ class RegionMembersCommand(QUndoCommand):
         self.scene._set_region_members(self.region, self.before)
 
 
+class CollapseCommand(QUndoCommand):
+    """Fold regions to a bar with their name, or open them again. Nothing moves."""
+
+    def __init__(self, scene: DiagramScene, regions: list[RegionItem], collapsed: bool) -> None:
+        verb = "Fold" if collapsed else "Unfold"
+        what = describe_region(regions[0]) if len(regions) == 1 else f"{len(regions)} regions"
+        super().__init__(f"{verb} {what}")
+        self.scene = scene
+        self.regions = list(regions)
+        self.collapsed = collapsed
+
+    def redo(self) -> None:
+        self.scene._apply_collapsed(self.regions, self.collapsed)
+
+    def undo(self) -> None:
+        self.scene._apply_collapsed(self.regions, not self.collapsed)
+
+
+class RevealCommand(QUndoCommand):
+    """Unfold the regions hiding a box, select it and bring it into view.
+
+    Undo folds them again and puts back what the user was looking at: the same
+    zoom and centre, and the same selection. Redo shows the box again.
+    """
+
+    def __init__(
+        self,
+        scene: DiagramScene,
+        box: BoxItem,
+        regions: list[RegionItem],
+        view_before: object,
+        selection_before: list,
+    ) -> None:
+        super().__init__(f"Show {describe_box(box)}")
+        self.scene = scene
+        self.box = box
+        self.regions = list(regions)
+        self.view_before = view_before
+        self.selection_before = list(selection_before)
+        # Known once the view has moved to the box, so the first redo leaves it to the caller.
+        self.view_after: object = None
+
+    def redo(self) -> None:
+        self.scene._apply_collapsed(self.regions, False)
+        if self.view_after is not None:
+            self.scene.clearSelection()
+            self.box.setSelected(True)
+            self.scene.restore_view(self.view_after)
+
+    def undo(self) -> None:
+        self.scene._apply_collapsed(self.regions, True)
+        self.scene.clearSelection()
+        for item in self.selection_before:
+            if item.scene() is self.scene and item.isVisible():
+                item.setSelected(True)
+        self.scene.restore_view(self.view_before)
+
+
 class AddArrowCommand(QUndoCommand):
     def __init__(self, scene: DiagramScene, arrow: ArrowItem) -> None:
         super().__init__("Add arrow")

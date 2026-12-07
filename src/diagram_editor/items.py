@@ -6,6 +6,8 @@ from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QFont,
+    QFontMetricsF,
     QPainter,
     QPainterPath,
     QPainterPathStroker,
@@ -50,6 +52,9 @@ REGION_TITLE_TEXT = QColor("#2c4a6e")
 PINNED_REGION_FILL = QColor(183, 121, 31, 24)
 PINNED_REGION_TITLE_FILL = QColor(183, 121, 31, 64)
 SELECTION_COLOR = QColor("#2b6cb0")
+SEARCH_MATCH_COLOR = QColor("#dd6b20")
+SEARCH_RING_OFFSET = 4.0
+SEARCH_RING_WIDTH = 3.0
 ARROW_COLOR = QColor("#4a5568")
 PLACEHOLDER_COLOR = QColor("#a0aec0")
 
@@ -64,6 +69,11 @@ ARROW_END_GRAB_RADIUS = 14.0
 ARROW_END_HANDLE_RADIUS = 4.0
 # Above boxes (z 0) and arrows (z -1).
 ARROW_LABEL_Z = 1.0
+# Arrows that end at the same folded region are drawn as one, with a count badge.
+BUNDLE_BADGE_HEIGHT = 18.0
+BUNDLE_BADGE_MIN_WIDTH = 26.0
+# Most connections listed in the tooltip of a bundle before "and N more".
+BUNDLE_TOOLTIP_LIMIT = 12
 DEFAULT_LABEL_POSITION = 0.5
 ARROW_LABEL_FILL = QColor("#f7f8fa")
 ARROW_LABEL_BORDER = QColor("#e2e8f0")
@@ -153,6 +163,7 @@ class ArrowLabel(EditableLabel):
 
     def __init__(self, arrow: ArrowItem) -> None:
         self._drag: tuple[float, float] | None = None
+        self._folded_click = False
         super().__init__(arrow)
         self.setZValue(ARROW_LABEL_Z)
 
@@ -183,6 +194,11 @@ class ArrowLabel(EditableLabel):
             event.ignore()
             return
         arrow = self.arrow
+        if arrow.is_folded():
+            # The arrow leads into a folded region: a click lists where it goes.
+            self._folded_click = True
+            event.accept()
+            return
         if not arrow.isSelected():
             if self.scene() is not None and not event.modifiers() & Qt.ControlModifier:
                 self.scene().clearSelection()
@@ -202,6 +218,13 @@ class ArrowLabel(EditableLabel):
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._folded_click:
+            self._folded_click = False
+            scene = self.scene()
+            if self.boundingRect().contains(event.pos()) and hasattr(scene, "show_connections"):
+                scene.show_connections(self.arrow, event.screenPos())
+            event.accept()
+            return
         if self.is_editing() or self._drag is None:
             super().mouseReleaseEvent(event)
             return
@@ -253,6 +276,7 @@ class BoxItem(QGraphicsItem):
         # The regions this box belongs to; they keep their frames around it.
         self.regions: list[RegionItem] = []
         self._drop_highlight = False
+        self._search_match = False
         self._pinned = False
         self._rect = QRectF(
             -BOX_MIN_WIDTH / 2, -BOX_MIN_HEIGHT / 2, BOX_MIN_WIDTH, BOX_MIN_HEIGHT
@@ -287,6 +311,16 @@ class BoxItem(QGraphicsItem):
     def scene_rect(self) -> QRectF:
         return self.mapRectToScene(self._rect)
 
+    def fold_target(self) -> RegionItem | None:
+        """The folded region this box is hidden inside (the largest, if several), or None."""
+        folded = [region for region in self.regions if region.collapsed]
+        return max(folded, key=lambda region: len(region.members)) if folded else None
+
+    def shown_rect(self) -> QRectF:
+        """Where arrows meet this box: its own rectangle, or the bar of the region it is folded into."""
+        target = self.fold_target()
+        return target.frame() if target is not None else self.scene_rect()
+
     def start_editing(self) -> None:
         self.label.start_editing()
 
@@ -294,6 +328,17 @@ class BoxItem(QGraphicsItem):
         """Mark this box as where a dragged arrow end would attach."""
         if on != self._drop_highlight:
             self._drop_highlight = on
+            self.update()
+
+    @property
+    def search_match(self) -> bool:
+        return self._search_match
+
+    def set_search_match(self, on: bool) -> None:
+        """Outline this box as a match for what the user is searching for."""
+        if on != self._search_match:
+            self.prepareGeometryChange()
+            self._search_match = on
             self.update()
 
     def _relayout(self) -> None:
@@ -311,7 +356,10 @@ class BoxItem(QGraphicsItem):
             region.refit()
 
     def boundingRect(self) -> QRectF:
-        return self._rect.adjusted(-2, -2, 2, 2)
+        margin = 2.0
+        if self._search_match:
+            margin = SEARCH_RING_OFFSET + SEARCH_RING_WIDTH
+        return self._rect.adjusted(-margin, -margin, margin, margin)
 
     def shape(self) -> QPainterPath:
         path = QPainterPath()
@@ -325,6 +373,13 @@ class BoxItem(QGraphicsItem):
         widget: QWidget | None = None,
     ) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
+        if self._search_match:
+            painter.setPen(QPen(SEARCH_MATCH_COLOR, SEARCH_RING_WIDTH))
+            painter.setBrush(Qt.NoBrush)
+            ring = self._rect.adjusted(
+                -SEARCH_RING_OFFSET, -SEARCH_RING_OFFSET, SEARCH_RING_OFFSET, SEARCH_RING_OFFSET
+            )
+            painter.drawRoundedRect(ring, BOX_CORNER_RADIUS + 3, BOX_CORNER_RADIUS + 3)
         if self._drop_highlight:
             pen = QPen(SELECTION_COLOR, 3, Qt.DashLine)
         elif self.isSelected():
@@ -378,6 +433,10 @@ def around_inner_frame(frame: QRectF) -> QRectF:
 
 # Space left beside a region's name inside its frame.
 REGION_TITLE_ROOM = 24.0
+# Room at the left of the title for the triangle that folds the region.
+REGION_TOGGLE_ROOM = 16.0
+# A folded region is drawn as a bar this tall, in place of its frame.
+REGION_CHIP_HEIGHT = REGION_TITLE_HEIGHT + 8.0
 
 
 class RegionItem(QGraphicsItem):
@@ -393,6 +452,7 @@ class RegionItem(QGraphicsItem):
         super().__init__()
         self.members: list[BoxItem] = list(boxes)
         self._pinned = False
+        self._collapsed = False
         self._rect = QRectF()
         self._drag: tuple[QPointF, dict, dict] | None = None
         self.setFlag(QGraphicsItem.ItemIsSelectable)
@@ -425,13 +485,50 @@ class RegionItem(QGraphicsItem):
             self._pinned = value
             self.update()
 
+    @property
+    def collapsed(self) -> bool:
+        """Whether the region is folded to a bar with its name, hiding its boxes."""
+        return self._collapsed
+
+    @collapsed.setter
+    def collapsed(self, value: bool) -> None:
+        if value != self._collapsed:
+            self._collapsed = value
+            self.refit()
+
     def min_width(self) -> float:
         """The least width the frame has, so that its name fits."""
-        return self.label.boundingRect().width() + REGION_TITLE_ROOM
+        return self.label.boundingRect().width() + REGION_TITLE_ROOM + REGION_TOGGLE_ROOM
 
     def frame(self) -> QRectF:
-        """The frame, in scene coordinates."""
+        """What is drawn, in scene coordinates: the frame, or the bar when folded."""
         return QRectF(self._rect)
+
+    def count_text(self) -> str:
+        count = len(self.members)
+        return f"{count} box" if count == 1 else f"{count} boxes"
+
+    def _count_font(self):
+        font = self.label.font()
+        font.setBold(False)
+        font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
+        return font
+
+    def _chip_width(self) -> float:
+        count = QFontMetricsF(self._count_font()).horizontalAdvance(self.count_text())
+        return 8.0 + REGION_TOGGLE_ROOM + self.label.boundingRect().width() + 14.0 + count + 12.0
+
+    def _title_height(self) -> float:
+        return REGION_CHIP_HEIGHT if self._collapsed else REGION_TITLE_HEIGHT
+
+    def toggle_rect(self) -> QRectF:
+        """The triangle in the title that folds and unfolds the region."""
+        return QRectF(
+            self._rect.left() + 6.0,
+            self._rect.top() + (self._title_height() - 14.0) / 2,
+            14.0,
+            14.0,
+        )
 
     def start_editing(self) -> None:
         self.label.start_editing()
@@ -440,32 +537,56 @@ class RegionItem(QGraphicsItem):
         scene = self.scene()
         return scene.nesting_height(self) if hasattr(scene, "nesting_height") else 0
 
-    def compute_frame(self) -> QRectF:
+    def compute_frame(self, honour_folds: bool = True) -> QRectF:
         """Where the frame goes: around the boxes, and around the frames of the
-        regions inside it, which can stick out where a long name widens them."""
-        if not self.members:
-            return QRectF()
+        regions inside it, which can stick out where a long name widens them.
+
+        A folded region is a bar centred where its frame would be. Boxes hidden
+        by a fold, and the frames of regions folded inside this one, are not
+        counted as what they hide, unless ``honour_folds`` is false.
+        """
+        if honour_folds and self._collapsed:
+            full = self.compute_frame(honour_folds=False)
+            if full.isNull():
+                return full
+            bar = QRectF(0.0, 0.0, self._chip_width(), REGION_CHIP_HEIGHT)
+            bar.moveCenter(full.center())
+            return bar
         around = QRectF()
         for box in self.members:
-            around = around.united(box.scene_rect())
-        pad, top = region_margins(self._nesting_height())
-        rect = around.adjusted(-pad, -top, pad, pad)
+            if not honour_folds or box.isVisible():
+                around = around.united(box.scene_rect())
+        rect = QRectF()
+        if not around.isNull():
+            pad, top = region_margins(self._nesting_height())
+            rect = around.adjusted(-pad, -top, pad, pad)
         scene = self.scene()
         if hasattr(scene, "inner_regions"):
             for inner in scene.inner_regions(self):
-                rect = rect.united(around_inner_frame(inner.compute_frame()))
-        rect.setWidth(max(rect.width(), self.min_width()))
+                inner_frame = inner.compute_frame(honour_folds)
+                if not inner_frame.isNull():
+                    rect = rect.united(around_inner_frame(inner_frame))
+        if not rect.isNull():
+            rect.setWidth(max(rect.width(), self.min_width()))
         return rect
 
     def refit(self) -> None:
         """Fit the frame around the boxes, and the name inside the frame's title bar."""
         rect = self.compute_frame()
         text = self.label.boundingRect()
+        scene = self.scene()
+        away = hasattr(scene, "folded_away") and scene.folded_away(self)
+        self.setVisible(not rect.isNull() and not away)
         if rect != self._rect:
             self.prepareGeometryChange()
             self._rect = rect
+            if self._collapsed:
+                for box in self.members:
+                    for arrow in box.arrows:
+                        arrow.update_path()
         self.label.setPos(
-            rect.left() + 8.0, rect.top() + (REGION_TITLE_HEIGHT - text.height()) / 2
+            rect.left() + 8.0 + REGION_TOGGLE_ROOM,
+            rect.top() + (self._title_height() - text.height()) / 2,
         )
         self.update()
 
@@ -475,6 +596,8 @@ class RegionItem(QGraphicsItem):
     def shape(self) -> QPainterPath:
         outer = QPainterPath()
         outer.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        if self._collapsed:
+            return outer
         inner = QPainterPath()
         inner.addRect(
             self._rect.adjusted(
@@ -487,37 +610,80 @@ class RegionItem(QGraphicsItem):
         painter.setRenderHint(QPainter.Antialiasing)
         selected = self.isSelected()
         pinned = self._pinned
+        title_fill = PINNED_REGION_TITLE_FILL if pinned else REGION_TITLE_FILL
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(PINNED_REGION_FILL if pinned else REGION_FILL))
-        painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
-        bar = QPainterPath()
-        bar.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
-        clip = QPainterPath()
-        clip.addRect(
-            QRectF(self._rect.left(), self._rect.top(), self._rect.width(), REGION_TITLE_HEIGHT)
-        )
-        painter.setBrush(QBrush(PINNED_REGION_TITLE_FILL if pinned else REGION_TITLE_FILL))
-        painter.drawPath(bar.intersected(clip))
+        if self._collapsed:
+            painter.setBrush(QBrush(BOX_FILL))
+            painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+            painter.setBrush(QBrush(title_fill))
+            painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        else:
+            painter.setBrush(QBrush(PINNED_REGION_FILL if pinned else REGION_FILL))
+            painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+            bar = QPainterPath()
+            bar.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+            clip = QPainterPath()
+            clip.addRect(
+                QRectF(self._rect.left(), self._rect.top(), self._rect.width(), REGION_TITLE_HEIGHT)
+            )
+            painter.setBrush(QBrush(title_fill))
+            painter.drawPath(bar.intersected(clip))
         painter.setBrush(Qt.NoBrush)
         if selected:
             border = QPen(SELECTION_COLOR, 2.5)
         elif pinned:
             border = QPen(PINNED_BORDER, 1.5, Qt.SolidLine)
         else:
-            border = QPen(REGION_BORDER, 1.5, Qt.DashLine)
+            border = QPen(REGION_BORDER, 1.5, Qt.SolidLine if self._collapsed else Qt.DashLine)
         painter.setPen(border)
         painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        self._paint_toggle(painter)
+        title_height = self._title_height()
+        right_edge = self._rect.right() - 12.0
         if pinned:
-            head = QPointF(self._rect.right() - 16.0, self._rect.top() + REGION_TITLE_HEIGHT / 2 - 2)
+            head = QPointF(self._rect.right() - 16.0, self._rect.top() + title_height / 2 - 2)
             paint_pin(painter, head)
+            right_edge -= 18.0
+        if self._collapsed:
+            painter.setPen(REGION_BORDER)
+            painter.setFont(self._count_font())
+            count_rect = QRectF(
+                self._rect.left(), self._rect.top(), right_edge - self._rect.left(), title_height
+            )
+            painter.drawText(count_rect, Qt.AlignVCenter | Qt.AlignRight, self.count_text())
         if not self.name and not self.label.is_editing():
             painter.setPen(PLACEHOLDER_COLOR)
             title = QRectF(
-                self._rect.left() + 10, self._rect.top(), self._rect.width() - 20, REGION_TITLE_HEIGHT
+                self._rect.left() + 10 + REGION_TOGGLE_ROOM,
+                self._rect.top(),
+                self._rect.width() - 20 - REGION_TOGGLE_ROOM,
+                title_height,
             )
             painter.drawText(title, Qt.AlignVCenter | Qt.AlignLeft, "Region")
 
+    def _paint_toggle(self, painter: QPainter) -> None:
+        box = self.toggle_rect()
+        c = box.center()
+        if self._collapsed:
+            points = [QPointF(c.x() - 3, c.y() - 5), QPointF(c.x() + 4, c.y()), QPointF(c.x() - 3, c.y() + 5)]
+        else:
+            points = [QPointF(c.x() - 5, c.y() - 3), QPointF(c.x() + 5, c.y() - 3), QPointF(c.x(), c.y() + 4)]
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(REGION_TITLE_TEXT))
+        painter.drawPolygon(QPolygonF(points))
+
     def mousePressEvent(self, event) -> None:
+        scene = self.scene()
+        if (
+            event.button() == Qt.LeftButton
+            and self.toggle_rect().adjusted(-3, -3, 3, 3).contains(event.scenePos())
+            and hasattr(scene, "set_collapsed")
+        ):
+            scene.clearSelection()
+            self.setSelected(True)
+            scene.set_collapsed([self], not self._collapsed)
+            event.accept()
+            return
         super().mousePressEvent(event)
         if event.button() != Qt.LeftButton:
             return
@@ -636,6 +802,11 @@ class ArrowItem(QGraphicsPathItem):
         # While an end is dragged: which end, the pointer, and the box it would
         # attach to if dropped now.
         self._end_drag: tuple[str, QPointF, BoxItem | None] | None = None
+        # The arrows drawn as this one because they join the same two things
+        # (boxes, or folded regions); only the first of them is drawn.
+        self._bundle: list[ArrowItem] = [self]
+        self._badge = QRectF()
+        self._click_pending = False
         self.label = ArrowLabel(self)
         self.label.setPlainText(label)
         self._apply_style()
@@ -651,7 +822,7 @@ class ArrowItem(QGraphicsPathItem):
         self.label.setPlainText(value)
 
     def start_editing(self) -> None:
-        if self._layout() is None:
+        if self._layout() is None or self.is_folded():
             return
         self.label.setVisible(True)
         self.label.start_editing()
@@ -685,7 +856,12 @@ class ArrowItem(QGraphicsPathItem):
         if layout is None:
             return None
         start, end = layout[0], layout[1]
-        if not self.waypoints or self._end_drag is not None:
+        if (
+            not self.waypoints
+            or self._end_drag is not None
+            or self.source.fold_target() is not None
+            or self.target.fold_target() is not None
+        ):
             return [start, end]
         # A bend that has ended up inside either box (because the box was moved)
         # is skipped, so the arrow doesn't double back into it.
@@ -740,12 +916,87 @@ class ArrowItem(QGraphicsPathItem):
             remaining -= length
         return points[-1]
 
+    def ends(self) -> tuple[BoxItem | RegionItem, BoxItem | RegionItem]:
+        """What the arrow joins as drawn: each end is its box, or the folded region hiding it."""
+        return (
+            self.source.fold_target() or self.source,
+            self.target.fold_target() or self.target,
+        )
+
+    def is_folded(self) -> bool:
+        """Whether either end is hidden inside a folded region."""
+        return self.source.fold_target() is not None or self.target.fold_target() is not None
+
+    @staticmethod
+    def _arrows_at(end) -> list[ArrowItem]:
+        if isinstance(end, BoxItem):
+            return list(end.arrows)
+        seen: dict[int, ArrowItem] = {}
+        for box in end.members:
+            for arrow in box.arrows:
+                seen[id(arrow)] = arrow
+        return list(seen.values())
+
+    def _same_ends(self, reverse: bool) -> list[ArrowItem]:
+        first, second = self.ends()
+        if reverse:
+            first, second = second, first
+        return [
+            other for other in self._arrows_at(first)
+            if other is not self and other.ends() == (first, second)
+        ]
+
+    def bundle(self) -> list[ArrowItem]:
+        """Every arrow that is drawn as this one, in the order they were made, this one included.
+
+        Only arrows that end at a folded region are ever bundled; arrows between
+        two visible boxes are alone.
+        """
+        if not self.is_folded():
+            return [self]
+        members = [self, *self._same_ends(reverse=False)]
+        scene = self.scene()
+        if hasattr(scene, "arrows"):
+            order = {arrow: i for i, arrow in enumerate(scene.arrows())}
+            members.sort(key=lambda arrow: order.get(arrow, len(order)))
+        return members
+
     def reverse(self) -> ArrowItem | None:
-        """The arrow between the same two boxes going the other way, if there is one."""
-        for arrow in self.source.arrows:
-            if arrow.source is self.target and arrow.target is self.source:
-                return arrow
-        return None
+        """The arrow between the same two boxes going the other way, if there is one.
+
+        With a folded region at an end, any arrow going the other way between
+        the same two things counts.
+        """
+        others = self._same_ends(reverse=True)
+        return others[0] if others else None
+
+    def related(self) -> list[ArrowItem]:
+        """The arrows whose drawing depends on this one: those it is bundled with and those going back."""
+        return [*self._same_ends(reverse=False), *self._same_ends(reverse=True)]
+
+    def describe(self) -> str:
+        """The connection in words: "Order API → ledger  (charge)"."""
+        text = f"{self.source.name or 'untitled'} → {self.target.name or 'untitled'}"
+        return f"{text}  ({self.text})" if self.text else text
+
+    def hidden_ends(self) -> list[BoxItem]:
+        """The boxes at this arrow's ends that are hidden inside a folded region."""
+        return [box for box in (self.source, self.target) if box.fold_target() is not None]
+
+    def connection_text(self) -> str:
+        """What the arrows drawn as this one connect, one per line, for a tooltip."""
+        shown = self._bundle[:BUNDLE_TOOLTIP_LIMIT]
+        lines = [arrow.describe() for arrow in shown]
+        if len(self._bundle) > len(shown):
+            lines.append(f"… and {len(self._bundle) - len(shown)} more")
+        if len(self._bundle) > 1:
+            lines.insert(0, f"{len(self._bundle)} connections:")
+        lines.append("Click to list them all and jump to one." if len(self._bundle) > 1
+                     else "Click to jump to it.")
+        return "\n".join(lines)
+
+    def bundle_size(self) -> int:
+        return len(self._bundle)
 
     def _layout(self) -> tuple[QPointF, QPointF, QPointF, float] | None:
         """Start, tip, unit normal and sideways offset, or None if the boxes overlap.
@@ -754,8 +1005,10 @@ class ArrowItem(QGraphicsPathItem):
         along its normal. The partner's normal points the opposite way, so the
         two end up side by side instead of on top of each other.
         """
-        source_rect = self.source.scene_rect()
-        target_rect = self.target.scene_rect()
+        if self._bundle[0] is not self:
+            return None
+        source_rect = self.source.shown_rect()
+        target_rect = self.target.shown_rect()
         if self._end_drag is not None:
             end_name, point, candidate = self._end_drag
             if candidate is not None:
@@ -774,7 +1027,11 @@ class ArrowItem(QGraphicsPathItem):
         unit = QPointF(line.dx() / length, line.dy() / length)
         normal = QPointF(-unit.y(), unit.x())
         offset = 0.0
-        if self._end_drag is None and not self.waypoints and self.reverse() is not None:
+        if (
+            self._end_drag is None
+            and (not self.waypoints or self.is_folded())
+            and self.reverse() is not None
+        ):
             # Keep the shifted line starting inside both boxes.
             limit = min(
                 source_rect.width(), source_rect.height(),
@@ -805,7 +1062,7 @@ class ArrowItem(QGraphicsPathItem):
     def end_near(self, point: QPointF) -> str | None:
         """"source" or "target" if ``point`` is close enough to grab that end."""
         points = self.endpoints()
-        if points is None:
+        if points is None or self.is_folded():
             return None
         start, end = points
         to_start = QLineF(point, start).length()
@@ -847,6 +1104,10 @@ class ArrowItem(QGraphicsPathItem):
         self.update_path()
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.is_folded() and self._badge_or_line_hit(event.pos()):
+            self._click_pending = True
+            event.accept()
+            return
         end_name = self.end_near(event.scenePos()) if event.button() == Qt.LeftButton else None
         if end_name is None:
             super().mousePressEvent(event)
@@ -866,7 +1127,17 @@ class ArrowItem(QGraphicsPathItem):
         self._drag_end_to(self._end_drag[0], event.scenePos())
         event.accept()
 
+    def _badge_or_line_hit(self, point: QPointF) -> bool:
+        return self.shape().contains(point)
+
     def mouseReleaseEvent(self, event) -> None:
+        if self._click_pending:
+            self._click_pending = False
+            scene = self.scene()
+            if self._badge_or_line_hit(event.pos()) and hasattr(scene, "show_connections"):
+                scene.show_connections(self, event.screenPos())
+            event.accept()
+            return
         if self._end_drag is None:
             super().mouseReleaseEvent(event)
             return
@@ -899,6 +1170,11 @@ class ArrowItem(QGraphicsPathItem):
     def update_path(self) -> None:
         line = QPainterPath()
         head = QPainterPath()
+        self._bundle = self.bundle()
+        folded = self.is_folded()
+        # What is hidden in a folded region is only reached by unfolding it, so
+        # arrows to it are neither selected nor edited, and describe themselves instead.
+        self.setFlag(QGraphicsItem.ItemIsSelectable, not folded)
         route = self._route()
         if route is not None:
             end = route[-1]
@@ -929,6 +1205,8 @@ class ArrowItem(QGraphicsPathItem):
         whole.addPath(head)
         self.setPath(whole)
         self._place_label()
+        self._badge = self._badge_rect(route) if route is not None else QRectF()
+        self.setToolTip(self.connection_text() if folded and route is not None else "")
 
     def _label_rect(self, layout, route: list[QPointF], fraction: float) -> QRectF:
         """Where the label would sit, in scene coordinates, at ``fraction`` along the arrow."""
@@ -969,9 +1247,33 @@ class ArrowItem(QGraphicsPathItem):
             return
         rect = self._label_rect(layout, self._route(), self.label_position)
         self.label.setPos(rect.x(), rect.y())
+        if len(self._bundle) > 1:
+            # The badge stands where the label would be; the tooltip lists the labels.
+            self.label.finish_editing()
+            self.label.setVisible(False)
+            return
         # An empty label is invisible, so it doesn't catch clicks meant for
         # the boxes it now sits above.
         self.label.setVisible(bool(self.text) or self.label.is_editing())
+
+    def _badge_font(self) -> QFont:
+        font = self.label.font()
+        font.setBold(True)
+        return font
+
+    def _badge_text(self) -> str:
+        return f"×{len(self._bundle)}"
+
+    def _badge_rect(self, route: list[QPointF]) -> QRectF:
+        """Where the count of bundled arrows is drawn, in scene coordinates, or an empty rect."""
+        layout = self._layout()
+        if len(self._bundle) < 2 or layout is None:
+            return QRectF()
+        center = self._label_rect(layout, route, self.label_position).center()
+        width = QFontMetricsF(self._badge_font()).horizontalAdvance(self._badge_text()) + 12.0
+        rect = QRectF(0.0, 0.0, max(BUNDLE_BADGE_MIN_WIDTH, width), BUNDLE_BADGE_HEIGHT)
+        rect.moveCenter(center)
+        return rect
 
     def _apply_style(self) -> None:
         color = SELECTION_COLOR if self.isSelected() else ARROW_COLOR
@@ -987,6 +1289,8 @@ class ArrowItem(QGraphicsPathItem):
         stroker.setWidth(ARROW_CLICK_WIDTH)
         shape = stroker.createStroke(self._line_path)
         shape.addPath(self._head_path)
+        if not self._badge.isNull():
+            shape.addRoundedRect(self._badge, BUNDLE_BADGE_HEIGHT / 2, BUNDLE_BADGE_HEIGHT / 2)
         return shape
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -1003,7 +1307,10 @@ class ArrowItem(QGraphicsPathItem):
 
     def boundingRect(self) -> QRectF:
         margin = ARROW_END_HANDLE_RADIUS + 1
-        return super().boundingRect().adjusted(-margin, -margin, margin, margin)
+        rect = super().boundingRect().adjusted(-margin, -margin, margin, margin)
+        if not self._badge.isNull():
+            rect = rect.united(self._badge.adjusted(-2, -2, 2, 2))
+        return rect
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
@@ -1012,6 +1319,13 @@ class ArrowItem(QGraphicsPathItem):
         painter.drawPath(self._line_path)
         painter.setBrush(self.brush())
         painter.drawPath(self._head_path)
+        if not self._badge.isNull():
+            painter.setPen(QPen(ARROW_COLOR, 1.2))
+            painter.setBrush(QBrush(BOX_FILL))
+            painter.drawRoundedRect(self._badge, BUNDLE_BADGE_HEIGHT / 2, BUNDLE_BADGE_HEIGHT / 2)
+            painter.setFont(self._badge_font())
+            painter.setPen(ARROW_LABEL_TEXT)
+            painter.drawText(self._badge, Qt.AlignCenter, self._badge_text())
         points = self.endpoints()
         if self.isSelected() and points is not None:
             # Handles showing that the ends can be dragged to another box.

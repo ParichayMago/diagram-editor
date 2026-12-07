@@ -5,8 +5,8 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -15,15 +15,22 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
 
 from diagram_editor import document
+from diagram_editor.find import FindBar
+from diagram_editor.items import BoxItem
 from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM
+from diagram_editor.overview import Overview
 from diagram_editor.scene import DiagramScene, Mode
 
 MIN_ZOOM = 0.1
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.15
+# Below this zoom a box's name is too small to read; jumping to a box zooms in to actual size.
+READABLE_ZOOM = 0.6
 NEW_BOX_OFFSET = 30.0
 SHOW_ALL_MARGIN = 40.0
 STATUS_TIMEOUT_MS = 5000
@@ -40,6 +47,9 @@ class DiagramView(QGraphicsView):
         self.setBackgroundBrush(QColor("#f7f8fa"))
         scene.mode_changed.connect(self._on_mode_changed)
         self.centerOn(0, 0)
+        self.overview = Overview(self)
+        self.overview.place()
+        scene.attach_view(self)
 
     def zoom(self) -> float:
         return self.transform().m11()
@@ -55,7 +65,10 @@ class DiagramView(QGraphicsView):
     def show_all(self) -> None:
         """Centre on the diagram, zooming out if it doesn't fit at actual size."""
         self.reset_zoom()
-        bounds = self.scene().itemsBoundingRect()
+        bounds = QRectF()
+        for item in self.scene().items():
+            if item.isVisible():
+                bounds = bounds.united(item.sceneBoundingRect())
         if bounds.isEmpty():
             self.centerOn(0, 0)
             return
@@ -68,6 +81,26 @@ class DiagramView(QGraphicsView):
             if self.zoom() < MIN_ZOOM:
                 self.zoom_by(1.0)
         self.centerOn(bounds.center())
+
+    def view_state(self):
+        """The zoom and the point at the centre of the view, to come back to with restore_view_state."""
+        return QTransform(self.transform()), self.visible_center()
+
+    def restore_view_state(self, state) -> None:
+        transform, center = state
+        self.setTransform(transform)
+        self.centerOn(center)
+
+    def reveal(self, box: BoxItem) -> None:
+        """Centre on ``box``, zooming in to actual size only if its name is too small to read."""
+        if self.zoom() < READABLE_ZOOM:
+            self.reset_zoom()
+        self.centerOn(box.scene_rect().center())
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        # Anything that changes what the view shows (scrolling, zoom, resize) repaints it.
+        self.overview.update()
 
     def visible_center(self) -> QPointF:
         return self.mapToScene(self.viewport().rect().center())
@@ -98,17 +131,26 @@ class MainWindow(QMainWindow):
 
         self.scene = DiagramScene(self)
         self.view = DiagramView(self.scene, self)
-        self.setCentralWidget(self.view)
+        self.find_bar = FindBar(self.scene, self.view)
+        central = QWidget(self)
+        column = QVBoxLayout(central)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.find_bar)
+        column.addWidget(self.view, 1)
+        self.setCentralWidget(central)
 
         self._hint = QLabel(self)
         self.statusBar().addWidget(self._hint, 1)
 
         self._build_file_menu()
         self._build_edit_menu()
+        self._build_view_menu()
         self._build_toolbar()
         self.scene.mode_changed.connect(self._on_mode_changed)
         self._on_mode_changed(self.scene.mode)
         self.scene.notice.connect(self._show_notice)
+        self.scene.reveal_requested.connect(self.view.reveal)
         # Unsaved changes are whatever lies between the saved point in the undo
         # history and now, so undoing back to the saved state clears the mark.
         self.scene.undo_stack.cleanChanged.connect(self._on_clean_changed)
@@ -159,6 +201,11 @@ class MainWindow(QMainWindow):
         stack.cleanChanged.connect(self._refresh_undo_actions)
         self._refresh_undo_actions()
 
+        self.find_action = QAction("&Find Box…", self)
+        self.find_action.setShortcut(QKeySequence("Ctrl+F"))
+        self.find_action.setToolTip("Jump to a box by typing part of its name (Ctrl+F)")
+        self.find_action.triggered.connect(self.find_bar.open_bar)
+
         self.layout_action = QAction("&Layout", self)
         self.layout_action.setShortcut(QKeySequence("Ctrl+L"))
         self.layout_action.setToolTip(
@@ -194,6 +241,9 @@ class MainWindow(QMainWindow):
         self.group_action = QAction("&Group into Region", self)
         self.group_action.setShortcut(QKeySequence("Ctrl+G"))
         self.group_action.triggered.connect(self.scene.group_selected)
+        self.fold_action = QAction("Fold Region", self)
+        self.fold_action.setShortcut(QKeySequence("Ctrl+Shift+F"))
+        self.fold_action.triggered.connect(self.scene.toggle_fold_selected)
         self.add_to_region_action = QAction("&Add to Selected Region", self)
         self.add_to_region_action.triggered.connect(self.scene.add_selected_to_region)
         self.remove_from_region_action = QAction("&Remove from Region", self)
@@ -213,15 +263,29 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.delete_menu_action)
         menu.addSeparator()
+        menu.addAction(self.find_action)
+        menu.addSeparator()
         menu.addAction(self.pin_action)
         menu.addSeparator()
         menu.addAction(self.group_action)
         menu.addAction(self.add_to_region_action)
         menu.addAction(self.remove_from_region_action)
+        menu.addAction(self.fold_action)
         menu.addAction(self.layout_action)
         direction_menu = menu.addMenu("Layout &Direction")
         for action in self.layout_direction_actions.values():
             direction_menu.addAction(action)
+
+    def _build_view_menu(self) -> None:
+        menu = self.menuBar().addMenu("&View")
+        self.overview_action = QAction("Show &Overview", self, checkable=True)
+        self.overview_action.setShortcut(QKeySequence("Ctrl+M"))
+        self.overview_action.setToolTip(
+            "A small map of the whole diagram in the corner of the canvas (Ctrl+M)"
+        )
+        self.overview_action.setChecked(self.view.overview.wanted)
+        self.overview_action.toggled.connect(self.view.overview.set_wanted)
+        menu.addAction(self.overview_action)
 
     def _refresh_pin_action(self, *_args) -> None:
         items = self.scene.selected_pinnable()
@@ -237,6 +301,12 @@ class MainWindow(QMainWindow):
         self.group_action.setEnabled(bool(self.scene.selected_boxes()))
         self.add_to_region_action.setEnabled(self.scene.can_add_to_region())
         self.remove_from_region_action.setEnabled(self.scene.can_remove_from_regions())
+        self.fold_action.setText(self.scene.fold_verb())
+        self.fold_action.setEnabled(bool(self.scene.selected_regions()))
+        self.fold_action.setToolTip(
+            "Fold the selected region to a bar with its name, or open it again; "
+            "its boxes stay where they are (Ctrl+Shift+F)"
+        )
 
     def _show_layout_direction(self, direction: str) -> None:
         self.layout_direction_actions[direction].setChecked(True)
@@ -273,6 +343,7 @@ class MainWindow(QMainWindow):
         if not self.maybe_save():
             return False
         self.scene.clear_diagram()
+        self.find_bar.refresh()
         self.view.reset_zoom()
         self.view.centerOn(0, 0)
         self._set_clean(None)
@@ -297,6 +368,7 @@ class MainWindow(QMainWindow):
             self.show_error(f"Could not open {path.name}", str(error))
             return False
         self._set_clean(path.resolve())
+        self.find_bar.refresh()
         self.view.show_all()
         self.statusBar().showMessage(f"Opened {path}", STATUS_TIMEOUT_MS)
         return True

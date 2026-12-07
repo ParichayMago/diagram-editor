@@ -20,7 +20,8 @@ out for straight arrows. A box that Layout must leave where it is has
 ``"pinned": true``; it is left out for boxes that aren't pinned. ``regions`` lists
 the named frames drawn around groups of boxes, each as ``{"name": ..., "boxes":
 [box ids]}``, with ``"pinned": true`` when Layout must leave the frame and its
-boxes where they are; it is left out when there are none. Box ids are kept across saves, and items
+boxes where they are and ``"collapsed": true`` when the region is folded to a
+bar (its boxes keep their positions); it is left out when there are none. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -81,6 +82,8 @@ def _region_dict(region, order) -> dict[str, Any]:
     }
     if region.pinned:
         entry["pinned"] = True
+    if region.collapsed:
+        entry["collapsed"] = True
     return entry
 
 
@@ -195,6 +198,10 @@ def validate(data: Any) -> None:
             isinstance(region.get("pinned", False), bool),
             f'{where} has a "pinned" that is not true or false.',
         )
+        _require(
+            isinstance(region.get("collapsed", False), bool),
+            f'{where} has a "collapsed" that is not true or false.',
+        )
 
     for i, arrow in enumerate(arrows, start=1):
         where = f"Arrow {i}"
@@ -249,12 +256,17 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
         )
         if added is not None and arrow.get("route"):
             added.set_waypoints(QPointF(x, y) for x, y in arrow["route"])
+    folded = []
     for region in data.get("regions", []):
-        scene.add_region(
+        added = scene.add_region(
             [by_id[box_id] for box_id in region["boxes"]],
             region.get("name", ""),
             pinned=region.get("pinned", False),
         )
+        if added is not None and region.get("collapsed", False):
+            folded.append(added)
+    if folded:
+        scene._apply_collapsed(folded, True)
     # Opening a file is not an edit; it starts a fresh history.
     scene.undo_stack.clear()
 
