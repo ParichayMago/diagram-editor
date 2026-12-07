@@ -368,6 +368,11 @@ class ArrowItem(QGraphicsPathItem):
         self.target = target
         # How far along the arrow the label sits, from 0 at the start to 1 at the tip.
         self.label_position = clamp_label_position(label_position)
+        # Points, in scene coordinates, the arrow bends through on its way from
+        # source to target. Empty for a straight arrow.
+        self.waypoints: list[QPointF] = []
+        self._line_path = QPainterPath()
+        self._head_path = QPainterPath()
         self.setFlag(QGraphicsItem.ItemIsSelectable)
         self.setAcceptHoverEvents(True)
         self.setZValue(-1)
@@ -403,6 +408,8 @@ class ArrowItem(QGraphicsPathItem):
         points = self.endpoints()
         if points is None:
             return self.label_position
+        if self.waypoints:
+            return self._fraction_along_route(point)
         start, end = points
         d = end - start
         length_sq = d.x() ** 2 + d.y() ** 2
@@ -410,6 +417,68 @@ class ArrowItem(QGraphicsPathItem):
             return self.label_position
         p = point - start
         return (p.x() * d.x() + p.y() * d.y()) / length_sq
+
+    def set_waypoints(self, points) -> None:
+        self.waypoints = [QPointF(p) for p in points]
+        self.update_path()
+
+    def _route(self) -> list[QPointF] | None:
+        """The points the arrow is drawn through, start to tip, or None if the boxes overlap."""
+        layout = self._layout()
+        if layout is None:
+            return None
+        start, end = layout[0], layout[1]
+        if not self.waypoints or self._end_drag is not None:
+            return [start, end]
+        # A bend that has ended up inside either box (because the box was moved)
+        # is skipped, so the arrow doesn't double back into it.
+        # A bend on a box's edge is where layout puts the first and last bends.
+        source_rect = self.source.scene_rect()
+        target_rect = self.target.scene_rect()
+        inside_source = source_rect.adjusted(1, 1, -1, -1)
+        inside_target = target_rect.adjusted(1, 1, -1, -1)
+        inner = [
+            p for p in self.waypoints
+            if not inside_source.contains(p) and not inside_target.contains(p)
+        ]
+        if not inner:
+            return [start, end]
+        source_center = source_rect.center()
+        target_center = target_rect.center()
+        start = exit_point(source_rect, source_center, inner[0] - source_center)
+        end = exit_point(target_rect, target_center, inner[-1] - target_center)
+        points = [start, *inner, end]
+        return [p for i, p in enumerate(points) if i == 0 or QLineF(p, points[i - 1]).length() > 0.01]
+
+    def _fraction_along_route(self, point: QPointF) -> float:
+        points = self._route()
+        lengths = [QLineF(a, b).length() for a, b in zip(points, points[1:])]
+        total = sum(lengths)
+        if total == 0:
+            return self.label_position
+        best_distance, best_along, travelled = math.inf, 0.0, 0.0
+        for (a, b), length in zip(zip(points, points[1:]), lengths):
+            if length > 0:
+                d = b - a
+                t = max(0.0, min(1.0, ((point - a).x() * d.x() + (point - a).y() * d.y()) / length**2))
+                nearest = a + d * t
+                distance = QLineF(point, nearest).length()
+                if distance < best_distance:
+                    best_distance, best_along = distance, travelled + t * length
+            travelled += length
+        return best_along / total
+
+    def _point_at(self, fraction: float) -> QPointF:
+        points = self._route()
+        if len(points) == 2:
+            return points[0] + (points[1] - points[0]) * fraction
+        lengths = [QLineF(a, b).length() for a, b in zip(points, points[1:])]
+        remaining = sum(lengths) * fraction
+        for (a, b), length in zip(zip(points, points[1:]), lengths):
+            if remaining <= length and length > 0:
+                return a + (b - a) * (remaining / length)
+            remaining -= length
+        return points[-1]
 
     def reverse(self) -> ArrowItem | None:
         """The arrow between the same two boxes going the other way, if there is one."""
@@ -445,7 +514,7 @@ class ArrowItem(QGraphicsPathItem):
         unit = QPointF(line.dx() / length, line.dy() / length)
         normal = QPointF(-unit.y(), unit.x())
         offset = 0.0
-        if self._end_drag is None and self.reverse() is not None:
+        if self._end_drag is None and not self.waypoints and self.reverse() is not None:
             # Keep the shifted line starting inside both boxes.
             limit = min(
                 source_rect.width(), source_rect.height(),
@@ -562,26 +631,28 @@ class ArrowItem(QGraphicsPathItem):
 
     def endpoints(self) -> tuple[QPointF, QPointF] | None:
         """Start and tip of the arrow in scene coordinates, or None if the boxes overlap."""
-        layout = self._layout()
-        if layout is None:
+        route = self._route()
+        if route is None:
             return None
-        return layout[0], layout[1]
+        return route[0], route[-1]
 
     def update_path(self) -> None:
-        path = QPainterPath()
-        points = self.endpoints()
-        if points is not None:
-            start, end = points
-            line = QLineF(start, end)
-            length = line.length()
+        line = QPainterPath()
+        head = QPainterPath()
+        route = self._route()
+        if route is not None:
+            end = route[-1]
+            last = QLineF(route[-2], end)
+            length = last.length()
             if length > 0:
-                unit = QPointF(line.dx() / length, line.dy() / length)
+                unit = QPointF(last.dx() / length, last.dy() / length)
                 normal = QPointF(-unit.y(), unit.x())
-                head_length = min(ARROW_HEAD_LENGTH, length)
-                base = end - unit * head_length
-                path.moveTo(start)
-                path.lineTo(base)
-                path.addPolygon(
+                base = end - unit * min(ARROW_HEAD_LENGTH, length)
+                line.moveTo(route[0])
+                for point in route[1:-1]:
+                    line.lineTo(point)
+                line.lineTo(base)
+                head.addPolygon(
                     QPolygonF(
                         [
                             end,
@@ -591,7 +662,12 @@ class ArrowItem(QGraphicsPathItem):
                         ]
                     )
                 )
-        self.setPath(path)
+        self.prepareGeometryChange()
+        self._line_path = line
+        self._head_path = head
+        whole = QPainterPath(line)
+        whole.addPath(head)
+        self.setPath(whole)
         self._place_label()
 
     def _place_label(self) -> None:
@@ -600,8 +676,8 @@ class ArrowItem(QGraphicsPathItem):
             self.label.finish_editing()
             self.label.setVisible(False)
             return
-        start, end, normal, offset = layout
-        mid = start + (end - start) * self.label_position
+        normal, offset = layout[2], layout[3]
+        mid = self._point_at(self.label_position)
         text_rect = self.label.boundingRect()
         if offset:
             # Move the label out to this arrow's side of the pair, far enough
@@ -628,7 +704,9 @@ class ArrowItem(QGraphicsPathItem):
     def shape(self) -> QPainterPath:
         stroker = QPainterPathStroker()
         stroker.setWidth(ARROW_CLICK_WIDTH)
-        return stroker.createStroke(self.path()) + self.path()
+        shape = stroker.createStroke(self._line_path)
+        shape.addPath(self._head_path)
+        return shape
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -649,8 +727,10 @@ class ArrowItem(QGraphicsPathItem):
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(self.pen())
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(self._line_path)
         painter.setBrush(self.brush())
-        painter.drawPath(self.path())
+        painter.drawPath(self._head_path)
         points = self.endpoints()
         if self.isSelected() and points is not None:
             # Handles showing that the ends can be dragged to another box.

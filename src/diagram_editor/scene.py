@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from PySide6.QtCore import QLineF, QPointF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QPen, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 
@@ -10,6 +10,7 @@ from diagram_editor.commands import (
     AddArrowCommand,
     AddBoxCommand,
     DeleteCommand,
+    LayoutCommand,
     MoveCommand,
     MoveLabelCommand,
     ReconnectArrowCommand,
@@ -22,8 +23,13 @@ from diagram_editor.items import (
     BoxItem,
     EditableLabel,
 )
+from diagram_editor.layout import layered_layout
 
 SCENE_EXTENT = 20000.0
+
+
+def _same_place(a: QPointF, b: QPointF) -> bool:
+    return abs(a.x() - b.x()) < 0.01 and abs(a.y() - b.y()) < 0.01
 
 
 class Mode(Enum):
@@ -153,6 +159,51 @@ class DiagramScene(QGraphicsScene):
         }
         if moves:
             self.push(MoveCommand(moves))
+
+    def auto_layout(self) -> None:
+        """Arrange every box in columns left to right, following the arrows.
+
+        Arrows that would run over other boxes are routed through the gaps
+        between them. One undoable step. The diagram keeps its centre, so it
+        stays in view.
+        """
+        boxes = self._boxes
+        if not boxes:
+            return
+        index = {box: i for i, box in enumerate(boxes)}
+        result = layered_layout(
+            [(box.rect().width(), box.rect().height()) for box in boxes],
+            [(index[a.source], index[a.target]) for a in self._arrows],
+        )
+        old_bounds = QRectF()
+        new_bounds = QRectF()
+        for box, (x, y) in zip(boxes, result.centers):
+            old_bounds = old_bounds.united(box.scene_rect())
+            size = box.rect()
+            new_bounds = new_bounds.united(
+                QRectF(x - size.width() / 2, y - size.height() / 2, size.width(), size.height())
+            )
+        shift = old_bounds.center() - new_bounds.center()
+        moves = {
+            box: (box.pos(), QPointF(x, y) + shift)
+            for box, (x, y) in zip(boxes, result.centers)
+        }
+        moves = {box: m for box, m in moves.items() if not _same_place(*m)}
+        routes = {}
+        for arrow, route in zip(self._arrows, result.routes):
+            new = [QPointF(x, y) + shift for x, y in route]
+            old = arrow.waypoints
+            if len(new) != len(old) or not all(_same_place(a, b) for a, b in zip(old, new)):
+                routes[arrow] = (old, new)
+        if moves or routes:
+            self.push(LayoutCommand(moves, routes))
+        if result.backward_arrows:
+            self.notice.emit(
+                f"{result.backward_arrows} arrow{'s' if result.backward_arrows > 1 else ''} "
+                "close loops, so they point back to the left."
+            )
+        elif not (moves or routes):
+            self.notice.emit("The diagram is already laid out.")
 
     def rename(self, item: BoxItem | ArrowItem, text: str) -> None:
         """Set a box's name or an arrow's label."""

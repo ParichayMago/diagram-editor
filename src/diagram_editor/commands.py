@@ -127,8 +127,42 @@ class MoveCommand(QUndoCommand):
             box.setPos(old)
 
 
+class LayoutCommand(QUndoCommand):
+    """Put boxes in new places and give arrows new routes, as one step."""
+
+    def __init__(
+        self,
+        moves: dict[BoxItem, tuple[QPointF, QPointF]],
+        routes: dict[ArrowItem, tuple[list[QPointF], list[QPointF]]],
+    ) -> None:
+        """``moves`` maps each box to its (old, new) position and ``routes``
+        each arrow to its (old, new) waypoints."""
+        super().__init__("Layout")
+        self.moves = {box: (QPointF(old), QPointF(new)) for box, (old, new) in moves.items()}
+        self.routes = {
+            arrow: ([QPointF(p) for p in old], [QPointF(p) for p in new])
+            for arrow, (old, new) in routes.items()
+        }
+
+    def redo(self) -> None:
+        for box, (_, new) in self.moves.items():
+            box.setPos(new)
+        for arrow, (_, new) in self.routes.items():
+            arrow.set_waypoints(new)
+
+    def undo(self) -> None:
+        for box, (old, _) in self.moves.items():
+            box.setPos(old)
+        for arrow, (old, _) in self.routes.items():
+            arrow.set_waypoints(old)
+
+
 class ReconnectArrowCommand(QUndoCommand):
-    """Move one end of an arrow to a different box. Its label stays as it is."""
+    """Move one end of an arrow to a different box. Its label stays as it is.
+
+    Bends the arrow was routed through belong to the old connection, so the
+    arrow goes straight until the next layout.
+    """
 
     def __init__(
         self, scene: DiagramScene, arrow: ArrowItem, end: str, old: BoxItem, new: BoxItem
@@ -139,11 +173,14 @@ class ReconnectArrowCommand(QUndoCommand):
         self.end = end
         self.old = old
         self.new = new
+        self.waypoints = [QPointF(p) for p in arrow.waypoints]
 
     def redo(self) -> None:
+        self.arrow.waypoints = []
         self.scene._reattach_arrow(self.arrow, self.end, self.new)
 
     def undo(self) -> None:
+        self.arrow.waypoints = [QPointF(p) for p in self.waypoints]
         self.scene._reattach_arrow(self.arrow, self.end, self.old)
 
 

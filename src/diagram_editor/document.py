@@ -7,12 +7,15 @@ A diagram is stored as UTF-8 JSON::
       "version": 1,
       "boxes": [{"id": "box-1", "name": "api-gateway", "x": 0.0, "y": 0.0}],
       "arrows": [{"source": "box-1", "target": "box-2", "label": "POST /orders",
-                  "label_position": 0.25}]
+                  "label_position": 0.25,
+                  "route": [[-180.0, 0.0], [-60.0, 90.0]]}]
     }
 
 Box positions are the box centres. ``label_position`` is how far along its
 arrow a label sits, from 0 at the start to 1 at the tip; it is left out when
-the label is in the middle (0.5), so older files and diffs stay unchanged. Box ids are kept across saves, and items
+the label is in the middle (0.5), so older files and diffs stay unchanged.
+``route`` lists the points an arrow bends through, as set by Layout; it is left
+out for straight arrows. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -64,6 +67,8 @@ def _arrow_dict(arrow) -> dict[str, Any]:
     position = round(arrow.label_position, 3)
     if position != DEFAULT_LABEL_POSITION:
         entry["label_position"] = position
+    if arrow.waypoints:
+        entry["route"] = [[round(p.x(), 2), round(p.y(), 2)] for p in arrow.waypoints]
     return entry
 
 
@@ -147,6 +152,15 @@ def validate(data: Any) -> None:
             _is_number(position) and 0 <= position <= 1,
             f"{where} has a label position that is not between 0 and 1.",
         )
+        route = arrow.get("route", [])
+        _require(
+            isinstance(route, list)
+            and all(
+                isinstance(p, list) and len(p) == 2 and all(_is_number(c) for c in p)
+                for p in route
+            ),
+            f"{where} has a route that is not a list of [x, y] points.",
+        )
 
 
 def load_dict(scene: DiagramScene, data: Any) -> None:
@@ -162,12 +176,14 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
             select=False,
         )
     for arrow in data.get("arrows", []):
-        scene.add_arrow(
+        added = scene.add_arrow(
             by_id[arrow["source"]],
             by_id[arrow["target"]],
             arrow.get("label", ""),
             arrow.get("label_position", DEFAULT_LABEL_POSITION),
         )
+        if added is not None and arrow.get("route"):
+            added.set_waypoints(QPointF(x, y) for x, y in arrow["route"])
     # Opening a file is not an edit; it starts a fresh history.
     scene.undo_stack.clear()
 

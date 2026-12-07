@@ -1,0 +1,313 @@
+import random
+
+import pytest
+from PySide6.QtCore import QPointF, QRectF
+
+from diagram_editor import document
+from diagram_editor.layout import _segment_hits as segment_hits
+from diagram_editor.layout import layered_layout
+
+SIZE = (120.0, 50.0)
+
+
+def rects(scene):
+    return [box.scene_rect() for box in scene.boxes()]
+
+
+def assert_no_overlap(scene):
+    boxes = rects(scene)
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            assert not a.intersects(b), (a, b)
+
+
+def tangle(scene, names, arrows, seed=1):
+    """Boxes dumped at random on top of each other, joined by the given arrows."""
+    rng = random.Random(seed)
+    boxes = {
+        name: scene.add_box(QPointF(rng.uniform(-50, 50), rng.uniform(-50, 50)), name)
+        for name in names
+    }
+    for source, target in arrows:
+        scene.add_arrow(boxes[source], boxes[target])
+    return boxes
+
+
+def test_every_box_is_right_of_the_boxes_pointing_at_it(scene):
+    boxes = tangle(
+        scene,
+        "ABCDEFG",
+        [("A", "B"), ("A", "C"), ("B", "D"), ("C", "D"), ("D", "E"), ("A", "E"), ("F", "C"), ("G", "F")],
+    )
+    scene.auto_layout()
+    for arrow in scene.arrows():
+        assert arrow.source.scene_rect().right() < arrow.target.scene_rect().left()
+    assert boxes["G"].scene_rect().right() < boxes["F"].scene_rect().left()
+    assert_no_overlap(scene)
+
+
+def test_unconnected_and_tall_boxes_do_not_overlap(scene):
+    tangle(scene, [f"box {i}" for i in range(30)], [(f"box {i}", f"box {i + 3}") for i in range(20)])
+    scene.add_box(QPointF(0, 0), "a much longer name than the others, which makes a wider box")
+    scene.auto_layout()
+    assert_no_overlap(scene)
+
+
+def test_layers_follow_the_longest_path(scene):
+    boxes = tangle(scene, "ABC", [("A", "B"), ("B", "C"), ("A", "C")])
+    scene.auto_layout()
+    xs = [boxes[n].pos().x() for n in "ABC"]
+    assert xs[0] < xs[1] < xs[2]
+
+
+def test_loops_still_place_every_box_without_overlap(scene):
+    boxes = tangle(scene, "ABCD", [("A", "B"), ("B", "C"), ("C", "A"), ("C", "D"), ("D", "C")])
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    assert_no_overlap(scene)
+    # The loop A→B→C→A and the pair C↔D each need one arrow pointing back.
+    assert len(notices) == 1 and notices[0].startswith("2 arrows")
+    assert boxes["A"].pos().x() < boxes["B"].pos().x() < boxes["C"].pos().x() < boxes["D"].pos().x()
+
+
+def test_layout_keeps_the_centre_of_the_diagram(scene):
+    tangle(scene, "ABC", [("A", "B"), ("B", "C")])
+    scene.add_box(QPointF(1000, 700), "far")
+
+    def centre():
+        bounds = None
+        for box in scene.boxes():
+            r = box.scene_rect()
+            bounds = r if bounds is None else bounds.united(r)
+        return bounds.center()
+
+    old = centre()
+    scene.auto_layout()
+    new = centre()
+    assert abs(new.x() - old.x()) < 0.01 and abs(new.y() - old.y()) < 0.01
+
+
+def test_layout_is_one_undo_step(scene):
+    tangle(scene, "ABCD", [("A", "B"), ("B", "C"), ("A", "D")])
+    before = document.to_dict(scene)
+    stack = scene.undo_stack
+    count = stack.count()
+    scene.auto_layout()
+    assert stack.count() == count + 1
+    assert stack.undoText() == "Layout"
+    assert document.to_dict(scene) != before
+    after = document.to_dict(scene)
+    scene.undo()
+    assert document.to_dict(scene) == before
+    scene.redo()
+    assert document.to_dict(scene) == after
+
+
+def test_laying_out_twice_changes_nothing(scene):
+    tangle(scene, "ABCD", [("A", "B"), ("B", "C"), ("A", "D")])
+    scene.auto_layout()
+    count = scene.undo_stack.count()
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    assert scene.undo_stack.count() == count
+    assert notices == ["The diagram is already laid out."]
+
+
+def test_empty_diagram_is_a_no_op(scene):
+    scene.auto_layout()
+    assert scene.undo_stack.count() == 0
+
+
+def test_layout_menu_item_and_shortcut(window, scene):
+    tangle(scene, "AB", [("B", "A")])
+    window.layout_action.trigger()
+    a, b = scene.boxes()
+    assert b.pos().x() < a.pos().x()
+    assert scene.undo_stack.undoText() == "Layout"
+    assert "Layout" in window.layout_action.text().replace("&", "")
+
+
+def test_columns_are_ordered_so_arrows_do_not_cross():
+    # Created in an order that would cross 0→3 with 1→2 if left as it is.
+    result = layered_layout([SIZE] * 4, [(0, 3), (1, 2)])
+    y = [c[1] for c in result.centers]
+    assert (y[0] < y[1]) == (y[3] < y[2])
+
+
+def test_large_deep_diagram_lays_out(scene):
+    # A long chain must not hit Python's recursion limit.
+    result = layered_layout([SIZE] * 3000, [(i, i + 1) for i in range(2999)])
+    assert result.layers[-1] == 2999 and result.backward_arrows == 0
+
+
+def drawn_points(arrow):
+    """The points an arrow is drawn through: start, its bends, tip."""
+    start, end = arrow.endpoints()
+    return [start, *arrow._route()[1:-1], end]
+
+
+def crosses(arrow, rect):
+    points = drawn_points(arrow)
+    box = rect.adjusted(-1, -1, 1, 1)
+    return any(
+        segment_hits(
+            (a.x(), a.y()), (b.x(), b.y()), box.left(), box.top(), box.right(), box.bottom()
+        )
+        for a, b in zip(points, points[1:])
+    )
+
+
+def assert_no_arrow_crosses_a_box(scene):
+    for arrow in scene.arrows():
+        for box in scene.boxes():
+            if box is arrow.source or box is arrow.target:
+                continue
+            assert not crosses(arrow, box.scene_rect()), (
+                arrow.source.name, arrow.target.name, box.name
+            )
+
+
+def random_diagram(scene, boxes, arrows, seed, loops=False):
+    rng = random.Random(seed)
+    made = [scene.add_box(QPointF(rng.uniform(-300, 300), rng.uniform(-300, 300)), f"box {i}")
+            for i in range(boxes)]
+    while len(scene.arrows()) < arrows:
+        a, b = rng.sample(range(boxes), 2)
+        if not loops and a > b:
+            a, b = b, a
+        scene.add_arrow(made[a], made[b], f"l{len(scene.arrows())}")
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("loops", [False, True])
+def test_no_arrow_runs_over_a_box_it_does_not_touch(scene, seed, loops):
+    random_diagram(scene, 40, 61, seed, loops)
+    scene.auto_layout()
+    assert_no_overlap(scene)
+    assert_no_arrow_crosses_a_box(scene)
+    if not loops:
+        for arrow in scene.arrows():
+            assert arrow.source.scene_rect().right() < arrow.target.scene_rect().left()
+
+
+def test_arrows_that_skip_columns_are_routed_around_boxes_between(scene):
+    a, b, c, d = (scene.add_box(QPointF(0, 0), n) for n in "ABCD")
+    scene.add_arrow(a, b)
+    scene.add_arrow(b, c)
+    scene.add_arrow(c, d)
+    skipping = scene.add_arrow(a, d)
+    scene.auto_layout()
+    # B and C sit on the straight line from A to D.
+    assert len(skipping.waypoints) >= 2
+    assert not crosses(skipping, b.scene_rect()) and not crosses(skipping, c.scene_rect())
+    assert all(not arrow.waypoints for arrow in scene.arrows() if arrow is not skipping)
+
+
+def test_clear_arrows_stay_straight(scene):
+    a, b, c = (scene.add_box(QPointF(0, 0), n) for n in "ABC")
+    scene.add_arrow(a, b)
+    scene.add_arrow(a, c)
+    scene.auto_layout()
+    assert all(not arrow.waypoints for arrow in scene.arrows())
+
+
+def test_two_way_arrow_between_distant_columns_gets_two_routes(scene):
+    boxes = [scene.add_box(QPointF(0, 0), n) for n in "ABCD"]
+    for left, right in zip(boxes, boxes[1:]):
+        scene.add_arrow(left, right)
+    there = scene.add_arrow(boxes[0], boxes[3])
+    back = scene.add_arrow(boxes[3], boxes[0])
+    scene.auto_layout()
+    assert there.waypoints and back.waypoints
+    assert there.waypoints != back.waypoints
+    assert_no_arrow_crosses_a_box(scene)
+    # Both arrows end on their own boxes, pointing the right way.
+    assert there.endpoints()[1].x() > there.endpoints()[0].x()
+    assert back.endpoints()[1].x() < back.endpoints()[0].x()
+
+
+def test_routes_are_undone_and_redone_with_the_layout(scene):
+    random_diagram(scene, 12, 20, 3)
+    before = document.to_dict(scene)
+    scene.auto_layout()
+    after = document.to_dict(scene)
+    assert any("route" in a for a in after["arrows"])
+    scene.undo()
+    assert document.to_dict(scene) == before
+    assert all(not a.waypoints for a in scene.arrows())
+    scene.redo()
+    assert document.to_dict(scene) == after
+
+
+def test_laying_out_again_keeps_routes_and_changes_nothing(scene):
+    random_diagram(scene, 20, 30, 2)
+    scene.auto_layout()
+    count = scene.undo_stack.count()
+    scene.auto_layout()
+    assert scene.undo_stack.count() == count
+
+
+def test_relayout_drops_routes_that_are_no_longer_needed(scene):
+    a, b, c = (scene.add_box(QPointF(0, 0), n) for n in "ABC")
+    scene.add_arrow(a, b)
+    scene.add_arrow(b, c)
+    skipping = scene.add_arrow(a, c)
+    scene.auto_layout()
+    assert skipping.waypoints
+    scene.remove_box(b)
+    scene.auto_layout()
+    assert skipping.waypoints == []
+
+
+def test_routes_are_saved_and_loaded(scene, tmp_path):
+    random_diagram(scene, 15, 25, 5)
+    scene.auto_layout()
+    routed = [a for a in scene.arrows() if a.waypoints]
+    assert routed
+    path = tmp_path / "d.json"
+    document.save_file(scene, path)
+    scene.clear_diagram()
+    document.load_file(scene, path)
+    reloaded = [a for a in scene.arrows() if a.waypoints]
+    assert len(reloaded) == len(routed)
+    assert_no_arrow_crosses_a_box(scene)
+
+
+def test_bad_routes_are_rejected():
+    data = {
+        "format": "diagram-editor", "version": 1,
+        "boxes": [{"id": "a", "x": 0, "y": 0}, {"id": "b", "x": 300, "y": 0}],
+        "arrows": [{"source": "a", "target": "b", "route": [[1, 2, 3]]}],
+    }
+    with pytest.raises(document.DiagramFileError, match="route"):
+        document.validate(data)
+
+
+def test_label_slides_along_the_whole_route(scene):
+    a, b, c = (scene.add_box(QPointF(0, 0), n) for n in "ABC")
+    scene.add_arrow(a, b)
+    scene.add_arrow(b, c)
+    arrow = scene.add_arrow(a, c, "skip")
+    scene.auto_layout()
+    points = drawn_points(arrow)
+    for fraction in (0.1, 0.5, 0.9):
+        point = arrow._point_at(fraction)
+        assert arrow.position_along(point) == pytest.approx(fraction, abs=0.01)
+    assert arrow._point_at(0) == points[0] and arrow._point_at(1) == points[-1]
+
+
+def test_reconnecting_a_routed_arrow_makes_it_straight_and_undo_restores_the_route(scene):
+    a, b, c = (scene.add_box(QPointF(0, 0), n) for n in "ABC")
+    scene.add_arrow(a, b)
+    scene.add_arrow(b, c)
+    arrow = scene.add_arrow(a, c)
+    other = scene.add_box(QPointF(0, 500), "D")
+    scene.auto_layout()
+    route = [QPointF(p) for p in arrow.waypoints]
+    assert route
+    assert scene.reconnect_arrow(arrow, "target", other)
+    assert arrow.waypoints == []
+    scene.undo()
+    assert arrow.waypoints == route

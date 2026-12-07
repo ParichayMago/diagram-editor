@@ -158,12 +158,25 @@ class MainWindow(QMainWindow):
         stack.cleanChanged.connect(self._refresh_undo_actions)
         self._refresh_undo_actions()
 
+        self.layout_action = QAction("&Layout", self)
+        self.layout_action.setShortcut(QKeySequence("Ctrl+L"))
+        self.layout_action.setToolTip(
+            "Arrange all boxes in columns, left to right, following the arrows (Ctrl+L)"
+        )
+        self.layout_action.triggered.connect(self.layout_diagram)
+
         self.delete_menu_action = QAction("&Delete", self)
         self.delete_menu_action.triggered.connect(self.scene.delete_selected)
         menu.addAction(self.undo_action)
         menu.addAction(self.redo_action)
         menu.addSeparator()
         menu.addAction(self.delete_menu_action)
+        menu.addSeparator()
+        menu.addAction(self.layout_action)
+
+    def layout_diagram(self) -> None:
+        self.scene.auto_layout()
+        self.view.show_all()
 
     def _refresh_undo_actions(self, *_args) -> None:
         stack = self.scene.undo_stack
@@ -338,6 +351,10 @@ class MainWindow(QMainWindow):
         self.delete_action.setToolTip("Delete the selected boxes and arrows (Delete)")
         self.delete_action.triggered.connect(self.scene.delete_selected)
         toolbar.addAction(self.delete_action)
+
+        toolbar.addSeparator()
+
+        toolbar.addAction(self.layout_action)
 
         toolbar.addSeparator()
 
