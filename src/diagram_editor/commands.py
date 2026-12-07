@@ -127,6 +127,27 @@ class MoveCommand(QUndoCommand):
             box.setPos(old)
 
 
+class PinCommand(QUndoCommand):
+    """Pin boxes so Layout leaves them where they are, or unpin them."""
+
+    def __init__(self, boxes: list[BoxItem], pinned: bool) -> None:
+        verb = "Pin" if pinned else "Unpin"
+        super().__init__(
+            f"{verb} {describe_box(boxes[0])}" if len(boxes) == 1 else f"{verb} {len(boxes)} boxes"
+        )
+        self.boxes = list(boxes)
+        self.pinned = pinned
+        self.before = [box.pinned for box in boxes]
+
+    def redo(self) -> None:
+        for box in self.boxes:
+            box.pinned = self.pinned
+
+    def undo(self) -> None:
+        for box, was in zip(self.boxes, self.before):
+            box.pinned = was
+
+
 class LayoutCommand(QUndoCommand):
     """Put boxes in new places, give arrows new routes and move labels, as one step."""
 

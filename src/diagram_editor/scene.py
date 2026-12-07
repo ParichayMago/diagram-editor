@@ -4,7 +4,7 @@ from enum import Enum
 
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QPen, QUndoCommand, QUndoStack
-from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene
+from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene, QMenu
 
 from diagram_editor.commands import (
     AddArrowCommand,
@@ -13,6 +13,7 @@ from diagram_editor.commands import (
     LayoutCommand,
     MoveCommand,
     MoveLabelCommand,
+    PinCommand,
     ReconnectArrowCommand,
     RenameCommand,
 )
@@ -117,9 +118,11 @@ class DiagramScene(QGraphicsScene):
         edit: bool = False,
         box_id: str | None = None,
         select: bool = True,
+        pinned: bool = False,
     ) -> BoxItem:
         box = BoxItem(name, box_id or self._new_box_id())
         box.setPos(pos)
+        box.pinned = pinned
         self.push(AddBoxCommand(self, box, naming=edit))
         if select:
             self.clearSelection()
@@ -167,6 +170,27 @@ class DiagramScene(QGraphicsScene):
         if moves:
             self.push(MoveCommand(moves))
 
+    def set_pinned(self, boxes: list[BoxItem], pinned: bool) -> None:
+        """Pin or unpin boxes; those already as asked are left out of the edit."""
+        changing = [box for box in boxes if box.pinned != pinned]
+        if changing:
+            self.push(PinCommand(changing, pinned))
+
+    def selected_boxes(self) -> list[BoxItem]:
+        selected = set(self.selectedItems())
+        return [box for box in self._boxes if box in selected]
+
+    def pin_verb(self) -> str:
+        """"Unpin" when every selected box is pinned, otherwise "Pin"."""
+        boxes = self.selected_boxes()
+        return "Unpin" if boxes and all(box.pinned for box in boxes) else "Pin"
+
+    def toggle_pin_selected(self) -> None:
+        """Pin the selected boxes, or unpin them if they are all pinned already."""
+        boxes = self.selected_boxes()
+        if boxes:
+            self.set_pinned(boxes, not all(box.pinned for box in boxes))
+
     @property
     def layout_direction(self) -> str:
         """Which way Layout runs; saved with the diagram."""
@@ -180,6 +204,9 @@ class DiagramScene(QGraphicsScene):
     def auto_layout(self, direction: str | None = None) -> None:
         """Arrange every box in columns following the arrows, left to right or
         (``direction`` "top-to-bottom") in rows from top to bottom.
+
+        Pinned boxes stay exactly where they are and the rest is arranged around
+        them; with any pinned, the diagram is not re-centred.
 
         ``direction`` defaults to the one the diagram last used, and becomes the
         diagram's direction from now on.
@@ -209,6 +236,7 @@ class DiagramScene(QGraphicsScene):
             for arrow in arrows
         ]
         pairs = [(index[a.source], index[a.target]) for a in arrows]
+        pins = {i: (box.pos().x(), box.pos().y()) for i, box in enumerate(boxes) if box.pinned}
 
         # Try the layout in place, widening the gaps between columns while some
         # label still has no clear spot, then put everything back for the command.
@@ -216,7 +244,7 @@ class DiagramScene(QGraphicsScene):
             for spread in LABEL_SPREADS:
                 result = layered_layout(
                     [(box.rect().width(), box.rect().height()) for box in boxes],
-                    pairs, label_sizes, spread, direction,
+                    pairs, label_sizes, spread, direction, pins,
                 )
                 new_bounds = QRectF()
                 for box, (x, y) in zip(boxes, result.centers):
@@ -224,7 +252,7 @@ class DiagramScene(QGraphicsScene):
                     new_bounds = new_bounds.united(QRectF(
                         x - size.width() / 2, y - size.height() / 2, size.width(), size.height()
                     ))
-                shift = old_bounds.center() - new_bounds.center()
+                shift = QPointF() if pins else old_bounds.center() - new_bounds.center()
                 for box, (x, y) in zip(boxes, result.centers):
                     box.setPos(QPointF(x, y) + shift)
                 for arrow, route in zip(arrows, result.routes):
@@ -511,6 +539,20 @@ class DiagramScene(QGraphicsScene):
         }
         if moves:
             self.push(MoveCommand(moves))
+
+    def contextMenuEvent(self, event) -> None:
+        box = self.box_at(event.scenePos())
+        if box is None:
+            super().contextMenuEvent(event)
+            return
+        if not box.isSelected():
+            self.clearSelection()
+            box.setSelected(True)
+        menu = QMenu()
+        pin = menu.addAction(self.pin_verb())
+        if menu.exec(event.screenPos()) is pin:
+            self.toggle_pin_selected()
+        event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if (

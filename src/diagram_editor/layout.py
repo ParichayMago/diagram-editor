@@ -29,6 +29,12 @@ boxes (or above or below them all), and runs along it. The slanted parts of a
 route lie in the empty gaps between columns, so a route never touches a box.
 Arrows whose straight line is already clear get no route.
 
+Boxes can be pinned. A block that holds pinned boxes is moved to best fit them, the
+pinned boxes are put back exactly where they were, and the boxes of the block
+that would be on top of them (or within a gap of them) slide along their column
+to clear them. Arrows whose route or straight line now crosses a box are sent
+round it. Blocks without a pinned box are stacked below everything else.
+
 Arrow labels are given room too: each gap between columns is made wide enough
 for the labels of the arrows that cross it, and ``choose_label_spots`` then
 finds a place along each arrow where its label covers no box and no other label.
@@ -36,6 +42,7 @@ finds a place along each arrow where its label covers no box and no other label.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 LEFT_TO_RIGHT = "left-to-right"
@@ -70,6 +77,13 @@ class LayoutResult:
     # For each arrow, in the order given, the points it must pass through from
     # its source to its target; empty when a straight line is clear.
     routes: list[list[tuple[float, float]]]
+    # What to add to a block's own coordinates to get the diagram's, when some
+    # of its boxes are pinned; (0, 0) otherwise.
+    offset: tuple[float, float] = (0.0, 0.0)
+
+
+Pin = tuple[float, float]
+Rect = tuple[float, float, float, float]  # left, top, right, bottom
 
 
 def layered_layout(
@@ -78,6 +92,7 @@ def layered_layout(
     label_sizes: list[tuple[float, float]] | None = None,
     spread: float = 1.0,
     direction: str = LEFT_TO_RIGHT,
+    pins: dict[int, Pin] | None = None,
 ) -> LayoutResult:
     """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices.
 
@@ -89,11 +104,40 @@ def layered_layout(
     ``label_sizes`` gives each arrow's label size, (0, 0) for none; the gaps
     between columns (rows, top to bottom) are widened to fit them. ``spread``
     scales every gap between columns. ``direction`` is LEFT_TO_RIGHT or TOP_TO_BOTTOM.
+
+    ``pins`` maps boxes to a centre they must keep. Pinned boxes take part in
+    the layout like any other (so the boxes they connect to end up on the right
+    side of them), but each block that holds a pinned box is placed where its
+    pinned boxes are, and the other boxes of the block are moved along their
+    column to clear them. Blocks without a pinned box go below everything
+    else. The result is in the diagram's own coordinates; nothing is
+    re-centred.
     """
     count = len(sizes)
     labels = list(label_sizes or [])
     labels += [(0.0, 0.0)] * (len(arrows) - len(labels))
+    block_of, block_boxes, block_arrows = _group_blocks(count, arrows)
 
+    if pins:
+        return _layout_around_pins(
+            sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows
+        )
+
+    centers: list[tuple[float, float]] = [(0.0, 0.0)] * count
+    layers = [0] * count
+    routes: list[list[tuple[float, float]]] = [[] for _ in arrows]
+    order = sorted(block_arrows, key=lambda b: block_boxes[b][0])
+    backward, top, widest = _stack_blocks(
+        order, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
+        centers, layers, routes, 0.0, 0.0,
+    )
+    loose = [box for box in range(count) if block_of[box] not in block_arrows]
+    _set_aside(sizes, loose, centers, top, widest)
+    return LayoutResult(centers, backward, layers, routes)
+
+
+def _group_blocks(count: int, arrows: list[tuple[int, int]]):
+    """The block each box belongs to, the boxes of each block and the arrows of each block."""
     block_of = _connected_blocks(count, arrows)
     block_boxes: dict[int, list[int]] = {}
     for box in range(count):
@@ -101,14 +145,20 @@ def layered_layout(
     block_arrows: dict[int, list[int]] = {}
     for number, (source, _) in enumerate(arrows):
         block_arrows.setdefault(block_of[source], []).append(number)
+    return block_of, block_boxes, block_arrows
 
-    centers: list[tuple[float, float]] = [(0.0, 0.0)] * count
-    layers = [0] * count
-    routes: list[list[tuple[float, float]]] = [[] for _ in arrows]
+
+def _stack_blocks(
+    order, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
+    centers, layers, routes, top: float, left: float,
+) -> tuple[int, float, float]:
+    """Lay out each block of ``order`` and stack them one under the other from
+    ``top``, their left edges at ``left``. Fills in ``centers``, ``layers`` and
+    ``routes``; returns how many arrows point back, where the next block would
+    start and how wide the widest block is."""
     backward = 0
-    top = 0.0
     widest = 0.0
-    for block in sorted(block_arrows, key=lambda b: block_boxes[b][0]):
+    for block in order:
         boxes = block_boxes[block]
         local = {box: i for i, box in enumerate(boxes)}
         numbers = block_arrows[block]
@@ -127,9 +177,9 @@ def layered_layout(
             for box, (x, y) in zip(boxes, result.centers)
         ]
         points += [point for n, route in zip(numbers, result.routes) for point in route]
-        left = min(x for x, _ in points)
+        block_left = min(x for x, _ in points)
         right = max(x for x, _ in points)
-        shift = (-left, top - min(y for _, y in points))
+        shift = (left - block_left, top - min(y for _, y in points))
         for box, (x, y), layer in zip(boxes, result.centers, result.layers):
             centers[box] = (x + shift[0], y + shift[1])
             layers[box] = layer
@@ -137,11 +187,320 @@ def layered_layout(
             routes[n] = [(x + shift[0], y + shift[1]) for x, y in route]
         backward += result.backward_arrows
         top += max(y for _, y in points) - min(y for _, y in points) + BLOCK_GAP
-        widest = max(widest, right - left)
+        widest = max(widest, right - block_left)
+    return backward, top, widest
 
-    loose = [box for box in range(count) if block_of[box] not in block_arrows]
-    _set_aside(sizes, loose, centers, top, widest)
-    return LayoutResult(centers, backward, layers, routes)
+
+def _box_rect(size: tuple[float, float], center: tuple[float, float]) -> Rect:
+    return (
+        center[0] - size[0] / 2, center[1] - size[1] / 2,
+        center[0] + size[0] / 2, center[1] + size[1] / 2,
+    )
+
+
+def _layout_around_pins(
+    sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows
+) -> LayoutResult:
+    """Layout with pinned boxes where they are; see ``layered_layout``."""
+    count = len(sizes)
+    centers: list[tuple[float, float]] = [(0.0, 0.0)] * count
+    layers = [0] * count
+    routes: list[list[tuple[float, float]]] = [[] for _ in arrows]
+    for box, point in pins.items():
+        centers[box] = point
+    pinned_rects = {box: _box_rect(sizes[box], point) for box, point in pins.items()}
+
+    order = sorted(block_arrows, key=lambda b: block_boxes[b][0])
+    anchored = [b for b in order if any(box in pins for box in block_boxes[b])]
+    free = [b for b in order if b not in anchored]
+
+    backward = 0
+    placed: list[Rect] = []  # boxes of blocks already placed around their pins
+    for block in anchored:
+        boxes = block_boxes[block]
+        local = {box: i for i, box in enumerate(boxes)}
+        numbers = block_arrows[block]
+        result = _layout_block(
+            [sizes[box] for box in boxes],
+            [(local[arrows[n][0]], local[arrows[n][1]]) for n in numbers],
+            [labels[n] for n in numbers],
+            spread,
+            direction,
+            {local[box]: pins[box] for box in boxes if box in pins},
+            [rect for box, rect in pinned_rects.items() if box not in local] + placed,
+        )
+        dx, dy = result.offset
+        for box, (x, y), layer in zip(boxes, result.centers, result.layers):
+            if box not in pins:
+                centers[box] = (x + dx, y + dy)
+                placed.append(_box_rect(sizes[box], centers[box]))
+            layers[box] = layer
+        for n, route in zip(numbers, result.routes):
+            routes[n] = [(x + dx, y + dy) for x, y in route]
+        backward += result.backward_arrows
+
+    # A box that was moved to make room, or a pinned one the layout didn't expect
+    # where it is, can leave an arrow's route over some other box.
+    shown = {box: _box_rect(sizes[box], centers[box]) for box in pins}
+    for block in anchored:
+        for box in block_boxes[block]:
+            shown[box] = _box_rect(sizes[box], centers[box])
+    obstacles = _Obstacles(shown)
+    for block in anchored:
+        for n in block_arrows[block]:
+            routes[n] = _clear_route(arrows[n], routes[n], centers, shown, obstacles)
+
+    left, top = 0.0, 0.0
+    bounds = list(shown.values())
+    bounds += [(x, y, x, y) for block in anchored for n in block_arrows[block] for x, y in routes[n]]
+    if bounds:
+        left = min(r[0] for r in bounds)
+        top = max(r[3] for r in bounds) + BLOCK_GAP
+    stacked, top, widest = _stack_blocks(
+        free, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
+        centers, layers, routes, top, left,
+    )
+    loose = [
+        box for box in range(count) if block_of[box] not in block_arrows and box not in pins
+    ]
+    _set_aside(sizes, loose, centers, top, widest, left)
+    return LayoutResult(centers, backward + stacked, layers, routes)
+
+
+def _avoid(sizes, columns, centers, lanes, extents, fixed: set[int], blocking: list[Rect]):
+    """Move the boxes and lanes of each column up or down, as little as it takes,
+    so none is within a box gap of a ``blocking`` rectangle that reaches across the
+    column. Boxes in ``fixed`` are left out: they are among the rectangles."""
+    count = len(sizes)
+    centers = list(centers)
+    lanes = dict(lanes)
+    for column, (left, right) in zip(columns, extents):
+        near = sorted(
+            (top - NODE_GAP, bottom + NODE_GAP)
+            for l, top, r, bottom in blocking
+            if l - NODE_GAP < right and r + NODE_GAP > left
+        )
+        if not near:
+            continue
+        intervals: list[list[float]] = []
+        for start, end in near:
+            if intervals and start <= intervals[-1][1]:
+                intervals[-1][1] = max(intervals[-1][1], end)
+            else:
+                intervals.append([start, end])
+        nodes = [node for node in column if node not in fixed]
+        items = []
+        for i, node in enumerate(nodes):
+            is_box = node < count
+            height = sizes[node][1] if is_box else 0.0
+            centre = centers[node][1] if is_box else lanes[node]
+            if i + 1 < len(nodes):
+                gap = NODE_GAP if is_box or nodes[i + 1] < count else LANE_GAP
+            else:
+                gap = 0.0
+            items.append((centre, height, gap))
+        for node, y in zip(nodes, _clear_of(items, [tuple(iv) for iv in intervals])):
+            if node < count:
+                centers[node] = (centers[node][0], y)
+            else:
+                lanes[node] = y
+    return centers, lanes
+
+
+def _clear_of(items: list[tuple[float, float, float]], intervals: list[tuple[float, float]]):
+    """New centres for a column's ``items`` (centre, height, gap after), in order,
+    keeping the order and the gaps and staying out of the blocked ``intervals``
+    (sorted, apart). Neighbours that end up on the same side of an interval
+    are kept together in a stack that sits as near as it can to where they were."""
+    segments = []
+    edge = -math.inf
+    for start, end in intervals:
+        segments.append((edge, start))
+        edge = end
+    segments.append((edge, math.inf))
+
+    def segment_of(centre: float) -> int:
+        j = 0
+        while j < len(intervals) and centre >= intervals[j][1]:
+            j += 1
+        if j < len(intervals) and centre > intervals[j][0]:
+            start, end = intervals[j]
+            if end - centre < centre - start:
+                j += 1
+        return j
+
+    wanted = []
+    for centre, _, _ in items:
+        wanted.append(max(wanted[-1] if wanted else 0, segment_of(centre)))
+    members: list[list[int]] = [[] for _ in segments]
+    for i, j in enumerate(wanted):
+        members[j].append(i)
+
+    result = [0.0] * len(items)
+    carried: list[int] = []
+    for (low, high), mine in zip(segments, members):
+        group = carried + mine
+        carried = []
+        while group:
+            offsets = []
+            used = 0.0
+            for i in group:
+                offsets.append(used + items[i][1] / 2)
+                used += items[i][1] + items[i][2]
+            total = used - items[group[-1]][2]
+            top = sum(items[i][0] - o for i, o in zip(group, offsets)) / len(group)
+            top = max(top, low)
+            if top + total > high:
+                top = high - total
+                if top < low - 1e-9:
+                    carried.insert(0, group.pop())
+                    continue
+            for i, o in zip(group, offsets):
+                result[i] = top + o
+            break
+    return result
+
+
+DETOUR_MARGIN = 14.0
+
+
+class _Obstacles:
+    """Boxes, bucketed by area, to find the ones a line passes near quickly."""
+
+    CELL = 256.0
+
+    def __init__(self, shown: dict[int, Rect]) -> None:
+        self._rects = shown
+        self._cells: dict[tuple[int, int], list[int]] = {}
+        for box, (left, top, right, bottom) in shown.items():
+            for cell in self._cells_of(
+                left - CLEARANCE, top - CLEARANCE, right + CLEARANCE, bottom + CLEARANCE
+            ):
+                self._cells.setdefault(cell, []).append(box)
+
+    def _cells_of(self, left, top, right, bottom):
+        size = self.CELL
+        for i in range(int(left // size), int(right // size) + 1):
+            for j in range(int(top // size), int(bottom // size) + 1):
+                yield i, j
+
+    def hits(self, start, end, skip: tuple[int, ...], margin: float) -> list[int]:
+        """The boxes, other than ``skip``, that the segment from ``start`` to ``end``
+        comes within ``margin`` of."""
+        found: dict[int, None] = {}
+        cells = self._cells_of(
+            min(start[0], end[0]), min(start[1], end[1]),
+            max(start[0], end[0]), max(start[1], end[1]),
+        )
+        for cell in cells:
+            for box in self._cells.get(cell, ()):
+                if box in found or box in skip:
+                    continue
+                left, top, right, bottom = self._rects[box]
+                if _segment_hits(
+                    start, end, left - margin, top - margin, right + margin, bottom + margin
+                ):
+                    found[box] = None
+        return list(found)
+
+    def rect(self, box: int) -> Rect:
+        return self._rects[box]
+
+
+def _clear_route(arrow, route, centers, shown: dict[int, Rect], obstacles: _Obstacles):
+    """``route`` if the arrow along it keeps clear of every box but its own two;
+    otherwise a straight arrow if that is clear; otherwise a route round the
+    boxes in the way. ``shown`` has the rectangle of every box that counts."""
+    source, target = arrow
+    # A bend inside either box isn't drawn (the arrow would double back into it).
+    drawn = [
+        p for p in route
+        if not _inside(shown[source], p) and not _inside(shown[target], p)
+    ]
+    path = [centers[source], *drawn, centers[target]]
+    margin = 2.0 if drawn else CLEARANCE
+    if all(not obstacles.hits(a, b, arrow, margin) for a, b in zip(path, path[1:])):
+        return route
+    if not obstacles.hits(centers[source], centers[target], arrow, CLEARANCE):
+        return []
+    detour = _detour(centers[source], centers[target], arrow, obstacles)
+    return route if detour is None else detour
+
+
+def _inside(rect: Rect, point) -> bool:
+    return rect[0] + 1 < point[0] < rect[2] - 1 and rect[1] + 1 < point[1] < rect[3] - 1
+
+
+# How many boxes an arrow may have to go round before it is left as it is.
+DETOUR_BOXES = 80
+
+
+def _detour(start, end, skip, obstacles: _Obstacles):
+    """The points an arrow from ``start`` to ``end`` bends through to go round the
+    boxes in its way, by the shortest way round their corners; None if there is none."""
+    considered = set(obstacles.hits(start, end, skip, CLEARANCE))
+    for _ in range(3):
+        if len(considered) > DETOUR_BOXES:
+            return None
+        grown = [
+            (l - DETOUR_MARGIN, t - DETOUR_MARGIN, r + DETOUR_MARGIN, b + DETOUR_MARGIN)
+            for l, t, r, b in map(obstacles.rect, considered)
+        ]
+        points = [start, end] + [
+            corner
+            for l, t, r, b in grown
+            for corner in ((l, t), (r, t), (r, b), (l, b))
+            if not any(o[0] < corner[0] < o[2] and o[1] < corner[1] < o[3] for o in grown)
+        ]
+        in_the_way: set[int] = set()
+        found = _shortest_path(points, skip, obstacles, in_the_way)
+        if found is not None:
+            return found
+        grew = len(considered)
+        considered |= in_the_way
+        if len(considered) == grew:
+            return None
+    return None
+
+
+def _shortest_path(points, skip, obstacles: _Obstacles, in_the_way: set[int]):
+    """A* from ``points[0]`` to ``points[1]`` through the others, along lines that
+    keep clear of every box. Boxes that stopped a line are added to ``in_the_way``."""
+    end = points[1]
+
+    def estimate(i: int) -> float:
+        return math.hypot(points[i][0] - end[0], points[i][1] - end[1])
+
+    best = {0: 0.0}
+    came: dict[int, int] = {}
+    done: set[int] = set()
+    while True:
+        here = min(
+            (i for i in best if i not in done), key=lambda i: best[i] + estimate(i), default=None
+        )
+        if here is None:
+            return None
+        if here == 1:
+            path = []
+            node = came[1]
+            while node != 0:
+                path.append(points[node])
+                node = came[node]
+            return path[::-1]
+        done.add(here)
+        for there in range(1, len(points)):
+            if there in done:
+                continue
+            a, b = points[here], points[there]
+            length = math.hypot(a[0] - b[0], a[1] - b[1])
+            if best.get(there, math.inf) <= best[here] + length:
+                continue
+            blocked = obstacles.hits(a, b, skip, CLEARANCE)
+            if blocked:
+                in_the_way.update(blocked)
+                continue
+            best[there] = best[here] + length
+            came[there] = here
 
 
 def _connected_blocks(count: int, arrows: list[tuple[int, int]]) -> list[int]:
@@ -165,9 +524,11 @@ def _set_aside(
     centers: list[tuple[float, float]],
     top: float,
     widest: float,
+    origin: float = 0.0,
 ) -> None:
-    """Lay boxes that have no arrows in rows from ``top`` down, in the order given,
-    starting a new row where the next box would pass the widest block or LOOSE_ROW_WIDTH."""
+    """Lay boxes that have no arrows in rows from ``top`` down, starting at ``origin``,
+    in the order given, starting a new row where the next box would pass the widest
+    block or LOOSE_ROW_WIDTH."""
     if not loose:
         return
     limit = max(widest, LOOSE_ROW_WIDTH)
@@ -177,7 +538,7 @@ def _set_aside(
     def finish_row() -> None:
         nonlocal top, left
         height = max(sizes[box][1] for box in row)
-        x = 0.0
+        x = origin
         for box in row:
             centers[box] = (x + sizes[box][0] / 2, top + height / 2)
             x += sizes[box][0] + NODE_GAP
@@ -199,8 +560,17 @@ def _layout_block(
     label_sizes: list[tuple[float, float]],
     spread: float,
     direction: str,
+    pins: dict[int, Pin] | None = None,
+    obstacles: list[Rect] | None = None,
 ) -> LayoutResult:
-    """Lay out one group of boxes that are all joined together."""
+    """Lay out one group of boxes that are all joined together.
+
+    With ``pins`` (the diagram-coordinate centres some boxes must keep) the
+    result's coordinates are the block's own: add ``offset`` to get the
+    diagram's. The block is moved as a whole to best fit its pins, then the
+    boxes that aren't pinned are moved along their column to stay clear of
+    the pinned boxes and of ``obstacles``, rectangles in diagram coordinates.
+    """
     if direction == TOP_TO_BOTTOM:
         turned = _layout_block(
             [(height, width) for width, height in sizes],
@@ -208,12 +578,15 @@ def _layout_block(
             [(height, width) for width, height in label_sizes],
             spread,
             LEFT_TO_RIGHT,
+            {box: (y, x) for box, (x, y) in (pins or {}).items()},
+            [(t, l, b, r) for l, t, r, b in obstacles or []],
         )
         return LayoutResult(
             [(y, x) for x, y in turned.centers],
             turned.backward_arrows,
             turned.layers,
             [[(y, x) for x, y in route] for route in turned.routes],
+            (turned.offset[1], turned.offset[0]),
         )
     count = len(sizes)
     arrow_edges, backward = _acyclic_edges(count, arrows)
@@ -221,8 +594,29 @@ def _layout_block(
     columns, chains = _order_columns(count, arrow_edges, layers)
     gaps = _column_gaps(layers, arrow_edges, label_sizes, spread)
     centers, lanes, extents = _place(sizes, columns, gaps)
-    routes = _route(sizes, arrows, arrow_edges, layers, columns, chains, centers, lanes, extents)
-    return LayoutResult(centers, backward, layers, routes)
+    offset = (0.0, 0.0)
+    if pins:
+        offset = (
+            sum(x - centers[box][0] for box, (x, _) in pins.items()) / len(pins),
+            sum(y - centers[box][1] for box, (_, y) in pins.items()) / len(pins),
+        )
+        fixed = {box: (x - offset[0], y - offset[1]) for box, (x, y) in pins.items()}
+        blocking = [
+            (fixed[box][0] - sizes[box][0] / 2, fixed[box][1] - sizes[box][1] / 2,
+             fixed[box][0] + sizes[box][0] / 2, fixed[box][1] + sizes[box][1] / 2)
+            for box in fixed
+        ] + [
+            (l - offset[0], t - offset[1], r - offset[0], b - offset[1])
+            for l, t, r, b in obstacles or []
+        ]
+        centers, lanes = _avoid(sizes, columns, centers, lanes, extents, set(fixed), blocking)
+        for box, point in fixed.items():
+            centers[box] = point
+    routes = _route(
+        sizes, arrows, arrow_edges, layers, columns, chains, centers, lanes, extents,
+        always_near=set(pins or ()),
+    )
+    return LayoutResult(centers, backward, layers, routes, offset)
 
 
 def _column_gaps(
@@ -660,7 +1054,7 @@ def _place(
 
 
 def _route(
-    sizes, arrows, edges, layers, columns, chains, centers, lanes, extents
+    sizes, arrows, edges, layers, columns, chains, centers, lanes, extents, always_near=frozenset()
 ) -> list[list[tuple[float, float]]]:
     """Routes for the arrows that need one: those that skip columns, or whose
     straight line passes too close to another box."""
@@ -669,6 +1063,7 @@ def _route(
         # Only boxes in the columns the line passes over can be in its way.
         low, high = sorted((layers[source], layers[target]))
         nearby = [n for column in columns[low : high + 1] for n in column if n < len(sizes)]
+        nearby += [n for n in always_near if n not in nearby]
         if _line_is_clear(sizes, centers, nearby, source, target):
             routes.append([])
             continue
@@ -720,9 +1115,6 @@ def _segment_hits(start, end, left, top, right, bottom) -> bool:
             if entering > leaving:
                 return False
     return True
-
-
-Rect = tuple[float, float, float, float]  # left, top, right, bottom
 
 
 class _Grid:

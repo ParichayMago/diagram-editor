@@ -183,15 +183,33 @@ class MainWindow(QMainWindow):
 
         self.delete_menu_action = QAction("&Delete", self)
         self.delete_menu_action.triggered.connect(self.scene.delete_selected)
+
+        self.pin_action = QAction("Pin", self)
+        self.pin_action.setShortcut(QKeySequence("Ctrl+P"))
+        self.pin_action.triggered.connect(self.scene.toggle_pin_selected)
+        self.scene.selectionChanged.connect(self._refresh_pin_action)
+        stack.indexChanged.connect(self._refresh_pin_action)
+        self._refresh_pin_action()
+
         menu.addAction(self.undo_action)
         menu.addAction(self.redo_action)
         menu.addSeparator()
         menu.addAction(self.delete_menu_action)
         menu.addSeparator()
+        menu.addAction(self.pin_action)
         menu.addAction(self.layout_action)
         direction_menu = menu.addMenu("Layout &Direction")
         for action in self.layout_direction_actions.values():
             direction_menu.addAction(action)
+
+    def _refresh_pin_action(self, *_args) -> None:
+        boxes = self.scene.selected_boxes()
+        verb = self.scene.pin_verb()
+        self.pin_action.setText(verb)
+        self.pin_action.setEnabled(bool(boxes))
+        self.pin_action.setToolTip(
+            f"{verb} the selected boxes: Layout leaves pinned boxes where they are (Ctrl+P)"
+        )
 
     def _show_layout_direction(self, direction: str) -> None:
         self.layout_direction_actions[direction].setChecked(True)
@@ -376,6 +394,7 @@ class MainWindow(QMainWindow):
 
         toolbar.addSeparator()
 
+        toolbar.addAction(self.pin_action)
         toolbar.addAction(self.layout_action)
 
         toolbar.addSeparator()

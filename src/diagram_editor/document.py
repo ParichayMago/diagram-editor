@@ -16,7 +16,8 @@ arrow a label sits, from 0 at the start to 1 at the tip; it is left out when
 the label is in the middle (0.5), so older files and diffs stay unchanged.
 ``layout_direction`` ("top-to-bottom") says which way Layout runs; it is left
 out for the default, left to right. ``route`` lists the points an arrow bends through, as set by Layout; it is left
-out for straight arrows. Box ids are kept across saves, and items
+out for straight arrows. A box that Layout must leave where it is has
+``"pinned": true``; it is left out for boxes that aren't pinned. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -47,20 +48,24 @@ def to_dict(scene: DiagramScene) -> dict[str, Any]:
     data: dict[str, Any] = {
         "format": FORMAT_NAME,
         "version": FORMAT_VERSION,
-        "boxes": [
-            {
-                "id": box.box_id,
-                "name": box.name,
-                "x": round(box.pos().x(), 2),
-                "y": round(box.pos().y(), 2),
-            }
-            for box in scene.boxes()
-        ],
+        "boxes": [_box_dict(box) for box in scene.boxes()],
         "arrows": [_arrow_dict(arrow) for arrow in scene.arrows()],
     }
     if scene.layout_direction != LEFT_TO_RIGHT:
         data["layout_direction"] = scene.layout_direction
     return data
+
+
+def _box_dict(box) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": box.box_id,
+        "name": box.name,
+        "x": round(box.pos().x(), 2),
+        "y": round(box.pos().y(), 2),
+    }
+    if box.pinned:
+        entry["pinned"] = True
+    return entry
 
 
 def _arrow_dict(arrow) -> dict[str, Any]:
@@ -147,6 +152,9 @@ def validate(data: Any) -> None:
             _is_number(box.get("x")) and _is_number(box.get("y")),
             f"{where} has no valid position.",
         )
+        _require(
+            isinstance(box.get("pinned", False), bool), f'{where} has a "pinned" that is not true or false.'
+        )
 
     for i, arrow in enumerate(arrows, start=1):
         where = f"Arrow {i}"
@@ -190,6 +198,7 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
             box.get("name", ""),
             box_id=box["id"],
             select=False,
+            pinned=box.get("pinned", False),
         )
     for arrow in data.get("arrows", []):
         added = scene.add_arrow(

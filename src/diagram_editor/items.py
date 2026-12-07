@@ -29,6 +29,10 @@ BOX_CORNER_RADIUS = 6.0
 
 BOX_FILL = QColor("#ffffff")
 BOX_BORDER = QColor("#4a5568")
+# A pinned box: Layout leaves it where it is.
+PINNED_FILL = QColor("#fff7dc")
+PINNED_BORDER = QColor("#b7791f")
+PIN_HEAD_RADIUS = 4.5
 SELECTION_COLOR = QColor("#2b6cb0")
 ARROW_COLOR = QColor("#4a5568")
 PLACEHOLDER_COLOR = QColor("#a0aec0")
@@ -223,6 +227,7 @@ class BoxItem(QGraphicsItem):
         )
         self.arrows: list[ArrowItem] = []
         self._drop_highlight = False
+        self._pinned = False
         self._rect = QRectF(
             -BOX_MIN_WIDTH / 2, -BOX_MIN_HEIGHT / 2, BOX_MIN_WIDTH, BOX_MIN_HEIGHT
         )
@@ -238,6 +243,17 @@ class BoxItem(QGraphicsItem):
     @name.setter
     def name(self, value: str) -> None:
         self.label.setPlainText(value)
+
+    @property
+    def pinned(self) -> bool:
+        """Whether Layout leaves this box where it is."""
+        return self._pinned
+
+    @pinned.setter
+    def pinned(self, value: bool) -> None:
+        if value != self._pinned:
+            self._pinned = value
+            self.update()
 
     def rect(self) -> QRectF:
         return QRectF(self._rect)
@@ -285,14 +301,26 @@ class BoxItem(QGraphicsItem):
             pen = QPen(SELECTION_COLOR, 3, Qt.DashLine)
         elif self.isSelected():
             pen = QPen(SELECTION_COLOR, 2.5)
+        elif self._pinned:
+            pen = QPen(PINNED_BORDER, 1.5)
         else:
             pen = QPen(BOX_BORDER, 1.5)
         painter.setPen(pen)
-        painter.setBrush(QBrush(BOX_FILL))
+        painter.setBrush(QBrush(PINNED_FILL if self._pinned else BOX_FILL))
         painter.drawRoundedRect(self._rect, BOX_CORNER_RADIUS, BOX_CORNER_RADIUS)
+        if self._pinned:
+            self._paint_pin(painter)
         if not self.name and not self.label.is_editing():
             painter.setPen(PLACEHOLDER_COLOR)
             painter.drawText(self._rect, Qt.AlignCenter, "Untitled")
+
+    def _paint_pin(self, painter: QPainter) -> None:
+        """A drawing pin in the top right corner: a round head with a needle below it."""
+        head = QPointF(self._rect.right() - 12.0, self._rect.top() + 11.0)
+        painter.setPen(QPen(PINNED_BORDER, 1.5, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(head + QPointF(-1.5, 3.0), head + QPointF(-5.5, 8.5))
+        painter.setBrush(QBrush(PINNED_BORDER))
+        painter.drawEllipse(head, PIN_HEAD_RADIUS, PIN_HEAD_RADIUS)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
