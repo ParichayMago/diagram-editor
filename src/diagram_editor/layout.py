@@ -273,7 +273,8 @@ def _acyclic_edges(
             predecessors[target].append(source)
         height = _flow_heights(outgoing, predecessors)
         for nodes in loops:
-            for place, node in enumerate(_order_group(nodes, outgoing, group, height)):
+            order = _order_group(nodes, outgoing, predecessors, group, height)
+            for place, node in enumerate(order):
                 position[node] = place
 
     edges = []
@@ -334,6 +335,7 @@ def _strongly_connected(count: int, outgoing: list[list[int]]) -> list[int]:
 
 FLOW_ROUNDS = 300
 MIN_TURN_COST = 0.1
+ENTRY_NUDGE = 0.01
 FLOW_COST_SLOPE = 0.3
 FLOW_REWEIGHT_EVERY = 20
 FLOW_BUDGET = 4_000_000
@@ -343,7 +345,11 @@ SIFT_BUDGET = 20_000_000
 
 
 def _order_group(
-    nodes: list[int], outgoing: list[list[int]], group: list[int], flow: list[float]
+    nodes: list[int],
+    outgoing: list[list[int]],
+    incoming: list[list[int]],
+    group: list[int],
+    flow: list[float],
 ) -> list[int]:
     """Order a group of boxes so that few arrows between them run backwards,
     given how far downstream each box of the diagram is."""
@@ -359,7 +365,8 @@ def _order_group(
     for source, target in arcs:
         successors[source].append(target)
         predecessors[target].append(source)
-    height = [flow[node] for node in nodes]
+    nudge = _entry_nudge(nodes, successors, incoming, group)
+    height = [flow[node] + nudge[i] for i, node in enumerate(nodes)]
     order = sorted(range(len(nodes)), key=lambda node: (height[node], node))
 
     # Turning an arrow round costs more the better it fits the flow: an arrow
@@ -375,6 +382,39 @@ def _order_group(
     passes = SIFT_BUDGET // (len(nodes) ** 2)
     _sift(order, successors, predecessors, out_cost, in_cost, passes)
     return [nodes[i] for i in order]
+
+
+def _entry_nudge(
+    nodes: list[int],
+    successors: list[list[int]],
+    incoming: list[list[int]],
+    group: list[int],
+) -> list[float]:
+    """A small amount, growing with how many arrows a box is from where the
+    rest of the diagram enters the group, to add to its height.
+
+    Boxes that call each other look the same to the flow, but one of them is
+    reached first: the one the arrows from outside the group lead to. That one
+    goes ahead, and the box it calls gets the reply arrow turned back at it.
+    The total is far below the gap between tiers, so it only settles ties.
+    """
+    entries = [
+        i for i, node in enumerate(nodes)
+        if any(group[parent] != group[node] for parent in incoming[node])
+    ]
+    distance = [0] * len(nodes)
+    if entries:
+        distance = [-1] * len(nodes)
+        for i in entries:
+            distance[i] = 0
+        queue = list(entries)
+        for i in queue:
+            for child in successors[i]:
+                if distance[child] < 0:
+                    distance[child] = distance[i] + 1
+                    queue.append(child)
+    longest = max(distance) + 1
+    return [ENTRY_NUDGE * d / longest for d in distance]
 
 
 def _flow_heights(

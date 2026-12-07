@@ -791,3 +791,46 @@ def test_laying_out_systems_twice_changes_nothing(scene):
     count = scene.undo_stack.count()
     scene.auto_layout()
     assert scene.undo_stack.count() == count
+
+
+# A reply that points back to the caller
+
+import itertools  # noqa: E402
+
+
+@pytest.mark.parametrize("created", list(itertools.permutations(
+    ["Web Storefront", "Order API", "Inventory Service"])))
+def test_a_called_box_goes_after_its_caller_with_the_reply_pointing_back(scene, created):
+    boxes = {n: scene.add_box(QPointF(i * 10, 0), n) for i, n in enumerate(created)}
+    scene.add_arrow(boxes["Web Storefront"], boxes["Order API"], "POST /orders")
+    request = scene.add_arrow(boxes["Order API"], boxes["Inventory Service"], "reserve stock")
+    reply = scene.add_arrow(boxes["Inventory Service"], boxes["Order API"], "stock.reserved")
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    xs = [boxes[n].pos().x() for n in ("Web Storefront", "Order API", "Inventory Service")]
+    assert xs[0] < xs[1] < xs[2]
+    assert before(request, LEFT_TO_RIGHT) and not before(reply, LEFT_TO_RIGHT)
+    assert notices[0].startswith("1 arrow close")
+    assert label_collisions(scene) == ([], [])
+
+
+@pytest.mark.parametrize("created", list(itertools.permutations(range(5))))
+def test_replies_do_not_pull_callees_ahead_of_their_callers(created):
+    # 0 web -> 1 api <-> 2 inventory -> 4 stock db; 1 api <-> 3 payments
+    names = {0: "web", 1: "api", 2: "inventory", 3: "payments", 4: "stock db"}
+    rank = {box: i for i, box in enumerate(created)}
+    arrows = [(0, 1), (1, 2), (2, 1), (2, 4), (1, 3), (3, 1)]
+    result = layered_layout(
+        [SIZE] * 5, [(rank[a], rank[b]) for a, b in arrows]
+    )
+    layer = {box: result.layers[rank[box]] for box in names}
+    assert layer[0] == 0 and layer[1] == 1
+    assert layer[2] == 2 and layer[3] == 2 and layer[4] == 3
+    assert result.backward_arrows == 2
+
+
+def test_a_loop_nothing_points_into_still_gets_an_order():
+    result = layered_layout([SIZE] * 3, [(0, 1), (1, 2), (2, 0)])
+    assert result.backward_arrows == 1
+    assert sorted(result.layers) == [0, 1, 2]
