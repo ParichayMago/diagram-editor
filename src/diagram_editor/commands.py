@@ -127,6 +127,20 @@ class MoveCommand(QUndoCommand):
             box.setPos(old)
 
 
+class MoveLabelCommand(QUndoCommand):
+    def __init__(self, arrow: ArrowItem, before: float, after: float) -> None:
+        super().__init__("Move arrow label")
+        self.arrow = arrow
+        self.before = before
+        self.after = after
+
+    def redo(self) -> None:
+        self.arrow.set_label_position(self.after)
+
+    def undo(self) -> None:
+        self.arrow.set_label_position(self.before)
+
+
 class RenameCommand(QUndoCommand):
     """Change a box's name or an arrow's label."""
 

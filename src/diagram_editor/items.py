@@ -39,6 +39,9 @@ ARROW_CLICK_WIDTH = 10.0
 # How far each arrow of a two-way pair sits from the line between the boxes.
 ARROW_PAIR_OFFSET = 12.0
 ARROW_PAIR_LABEL_GAP = 3.0
+# Above boxes (z 0) and arrows (z -1).
+ARROW_LABEL_Z = 1.0
+DEFAULT_LABEL_POSITION = 0.5
 ARROW_LABEL_FILL = QColor("#f7f8fa")
 ARROW_LABEL_BORDER = QColor("#e2e8f0")
 ARROW_LABEL_TEXT = QColor("#2d3748")
@@ -52,14 +55,19 @@ class EditableLabel(QGraphicsTextItem):
     While editing, Ctrl+Z undoes typing within the label.
     """
 
-    def __init__(self, owner: QGraphicsItem) -> None:
-        super().__init__(owner)
+    def __init__(self, owner: QGraphicsItem, parent: QGraphicsItem | None = None) -> None:
+        super().__init__(parent)
         self._owner = owner
         self._text_before = ""
         # Tracked separately from the interaction flags because turning those
         # off drops focus, which re-enters finish_editing through focusOutEvent.
         self._editing = False
         self._stop_editing_state()
+
+    @property
+    def owner(self) -> QGraphicsItem:
+        """The box or arrow this text belongs to."""
+        return self._owner
 
     def is_editing(self) -> bool:
         return self._editing
@@ -113,7 +121,83 @@ class EditableLabel(QGraphicsTextItem):
 
 
 class ArrowLabel(EditableLabel):
-    """What travels over an arrow, drawn on a backing so the line doesn't cross the text."""
+    """What travels over an arrow, drawn on a backing so the line doesn't cross the text.
+
+    It is a separate top-level item rather than a child of the arrow so it can
+    be drawn above boxes: an arrow passing behind a box must not hide its label.
+    Dragging the label slides it along its arrow.
+    """
+
+    def __init__(self, arrow: ArrowItem) -> None:
+        self._drag: tuple[float, float] | None = None
+        super().__init__(arrow)
+        self.setZValue(ARROW_LABEL_Z)
+
+    @property
+    def arrow(self) -> ArrowItem:
+        return self._owner
+
+    def _stop_editing_state(self) -> None:
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        self.setAcceptedMouseButtons(Qt.LeftButton)
+        self.setCursor(Qt.OpenHandCursor)
+
+    def start_editing(self) -> None:
+        super().start_editing()
+        self.setCursor(Qt.IBeamCursor)
+
+    def finish_editing(self) -> None:
+        was_editing = self.is_editing()
+        super().finish_editing()
+        if was_editing:
+            self.arrow._place_label()
+
+    def mousePressEvent(self, event) -> None:
+        if self.is_editing():
+            super().mousePressEvent(event)
+            return
+        if event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        arrow = self.arrow
+        if not arrow.isSelected():
+            if self.scene() is not None and not event.modifiers() & Qt.ControlModifier:
+                self.scene().clearSelection()
+            arrow.setSelected(True)
+        self._drag = (arrow.label_position, arrow.position_along(event.scenePos()))
+        self.setCursor(Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.is_editing() or self._drag is None:
+            super().mouseMoveEvent(event)
+            return
+        start, grabbed_at = self._drag
+        self.arrow.set_label_position(
+            start + self.arrow.position_along(event.scenePos()) - grabbed_at
+        )
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self.is_editing() or self._drag is None:
+            super().mouseReleaseEvent(event)
+            return
+        start, _ = self._drag
+        self._drag = None
+        self.setCursor(Qt.OpenHandCursor)
+        arrow = self.arrow
+        scene = self.scene()
+        if arrow.label_position != start and hasattr(scene, "label_moved"):
+            scene.label_moved(arrow, start, arrow.label_position)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self.is_editing():
+            super().mouseDoubleClickEvent(event)
+            return
+        if event.button() == Qt.LeftButton:
+            self.arrow.start_editing()
+            event.accept()
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         if self.toPlainText() or self.is_editing():
@@ -138,7 +222,7 @@ class BoxItem(QGraphicsItem):
         self._rect = QRectF(
             -BOX_MIN_WIDTH / 2, -BOX_MIN_HEIGHT / 2, BOX_MIN_WIDTH, BOX_MIN_HEIGHT
         )
-        self.label = EditableLabel(self)
+        self.label = EditableLabel(self, self)
         self.label.setPlainText(name)
         self.label.document().contentsChanged.connect(self._relayout)
         self._relayout()
@@ -212,6 +296,10 @@ class BoxItem(QGraphicsItem):
         return super().itemChange(change, value)
 
 
+def clamp_label_position(position: float) -> float:
+    return min(1.0, max(0.0, float(position)))
+
+
 def boundary_point(rect: QRectF, toward: QPointF) -> QPointF:
     """Where the ray from the centre of ``rect`` toward ``toward`` leaves it."""
     center = rect.center()
@@ -251,10 +339,18 @@ def exit_point(rect: QRectF, origin: QPointF, direction: QPointF) -> QPointF:
 class ArrowItem(QGraphicsPathItem):
     """A directed connection from one box to another that follows both boxes."""
 
-    def __init__(self, source: BoxItem, target: BoxItem, label: str = "") -> None:
+    def __init__(
+        self,
+        source: BoxItem,
+        target: BoxItem,
+        label: str = "",
+        label_position: float = DEFAULT_LABEL_POSITION,
+    ) -> None:
         super().__init__()
         self.source = source
         self.target = target
+        # How far along the arrow the label sits, from 0 at the start to 1 at the tip.
+        self.label_position = clamp_label_position(label_position)
         self.setFlag(QGraphicsItem.ItemIsSelectable)
         self.setZValue(-1)
         self.label = ArrowLabel(self)
@@ -272,13 +368,27 @@ class ArrowItem(QGraphicsPathItem):
         self.label.setPlainText(value)
 
     def start_editing(self) -> None:
+        if self._layout() is None:
+            return
+        self.label.setVisible(True)
         self.label.start_editing()
 
-    def label_rect(self) -> QRectF:
-        """The label's area in this item's coordinates, empty when it is hidden."""
-        if not self.label.isVisible():
-            return QRectF()
-        return self.label.mapRectToParent(self.label.boundingRect())
+    def set_label_position(self, position: float) -> None:
+        self.label_position = clamp_label_position(position)
+        self._place_label()
+
+    def position_along(self, point: QPointF) -> float:
+        """The fraction along the arrow nearest to ``point``."""
+        points = self.endpoints()
+        if points is None:
+            return self.label_position
+        start, end = points
+        d = end - start
+        length_sq = d.x() ** 2 + d.y() ** 2
+        if length_sq == 0:
+            return self.label_position
+        p = point - start
+        return (p.x() * d.x() + p.y() * d.y()) / length_sq
 
     def reverse(self) -> ArrowItem | None:
         """The arrow between the same two boxes going the other way, if there is one."""
@@ -348,7 +458,6 @@ class ArrowItem(QGraphicsPathItem):
                         ]
                     )
                 )
-        self.prepareGeometryChange()
         self.setPath(path)
         self._place_label()
 
@@ -357,10 +466,9 @@ class ArrowItem(QGraphicsPathItem):
         if layout is None:
             self.label.finish_editing()
             self.label.setVisible(False)
-            self.update()
             return
         start, end, normal, offset = layout
-        mid = (start + end) / 2
+        mid = start + (end - start) * self.label_position
         text_rect = self.label.boundingRect()
         if offset:
             # Move the label out to this arrow's side of the pair, far enough
@@ -370,13 +478,10 @@ class ArrowItem(QGraphicsPathItem):
                 text_rect.width() * abs(normal.x()) + text_rect.height() * abs(normal.y())
             ) / 2
             mid = between + normal * max(offset, half_extent + ARROW_PAIR_LABEL_GAP)
-        self.prepareGeometryChange()
         self.label.setPos(mid.x() - text_rect.width() / 2, mid.y() - text_rect.height() / 2)
-        self.label.setVisible(True)
-        self.update()
-
-    def boundingRect(self) -> QRectF:
-        return super().boundingRect().united(self.label_rect())
+        # An empty label is invisible, so it doesn't catch clicks meant for
+        # the boxes it now sits above.
+        self.label.setVisible(bool(self.text) or self.label.is_editing())
 
     def _apply_style(self) -> None:
         color = SELECTION_COLOR if self.isSelected() else ARROW_COLOR
@@ -390,13 +495,7 @@ class ArrowItem(QGraphicsPathItem):
     def shape(self) -> QPainterPath:
         stroker = QPainterPathStroker()
         stroker.setWidth(ARROW_CLICK_WIDTH)
-        shape = stroker.createStroke(self.path()) + self.path()
-        label_rect = self.label_rect()
-        if not label_rect.isEmpty():
-            label_path = QPainterPath()
-            label_path.addRect(label_rect)
-            shape = shape.united(label_path)
-        return shape
+        return stroker.createStroke(self.path()) + self.path()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:

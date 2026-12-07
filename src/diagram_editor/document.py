@@ -6,10 +6,13 @@ A diagram is stored as UTF-8 JSON::
       "format": "diagram-editor",
       "version": 1,
       "boxes": [{"id": "box-1", "name": "api-gateway", "x": 0.0, "y": 0.0}],
-      "arrows": [{"source": "box-1", "target": "box-2", "label": "POST /orders"}]
+      "arrows": [{"source": "box-1", "target": "box-2", "label": "POST /orders",
+                  "label_position": 0.25}]
     }
 
-Box positions are the box centres. Box ids are kept across saves, and items
+Box positions are the box centres. ``label_position`` is how far along its
+arrow a label sits, from 0 at the start to 1 at the tip; it is left out when
+the label is in the middle (0.5), so older files and diffs stay unchanged. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -23,6 +26,7 @@ from typing import Any
 
 from PySide6.QtCore import QPointF
 
+from diagram_editor.items import DEFAULT_LABEL_POSITION
 from diagram_editor.scene import DiagramScene
 
 FORMAT_NAME = "diagram-editor"
@@ -47,15 +51,20 @@ def to_dict(scene: DiagramScene) -> dict[str, Any]:
             }
             for box in scene.boxes()
         ],
-        "arrows": [
-            {
-                "source": arrow.source.box_id,
-                "target": arrow.target.box_id,
-                "label": arrow.text,
-            }
-            for arrow in scene.arrows()
-        ],
+        "arrows": [_arrow_dict(arrow) for arrow in scene.arrows()],
     }
+
+
+def _arrow_dict(arrow) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "source": arrow.source.box_id,
+        "target": arrow.target.box_id,
+        "label": arrow.text,
+    }
+    position = round(arrow.label_position, 3)
+    if position != DEFAULT_LABEL_POSITION:
+        entry["label_position"] = position
+    return entry
 
 
 def to_json(data: dict[str, Any]) -> str:
@@ -133,6 +142,11 @@ def validate(data: Any) -> None:
         _require(
             isinstance(arrow.get("label", ""), str), f"{where} has a label that is not text."
         )
+        position = arrow.get("label_position", DEFAULT_LABEL_POSITION)
+        _require(
+            _is_number(position) and 0 <= position <= 1,
+            f"{where} has a label position that is not between 0 and 1.",
+        )
 
 
 def load_dict(scene: DiagramScene, data: Any) -> None:
@@ -149,7 +163,10 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
         )
     for arrow in data.get("arrows", []):
         scene.add_arrow(
-            by_id[arrow["source"]], by_id[arrow["target"]], arrow.get("label", "")
+            by_id[arrow["source"]],
+            by_id[arrow["target"]],
+            arrow.get("label", ""),
+            arrow.get("label_position", DEFAULT_LABEL_POSITION),
         )
     # Opening a file is not an edit; it starts a fresh history.
     scene.undo_stack.clear()

@@ -11,9 +11,16 @@ from diagram_editor.commands import (
     AddBoxCommand,
     DeleteCommand,
     MoveCommand,
+    MoveLabelCommand,
     RenameCommand,
 )
-from diagram_editor.items import SELECTION_COLOR, ArrowItem, BoxItem, EditableLabel
+from diagram_editor.items import (
+    DEFAULT_LABEL_POSITION,
+    SELECTION_COLOR,
+    ArrowItem,
+    BoxItem,
+    EditableLabel,
+)
 
 SCENE_EXTENT = 20000.0
 
@@ -106,14 +113,18 @@ class DiagramScene(QGraphicsScene):
         return box
 
     def add_arrow(
-        self, source: BoxItem, target: BoxItem, label: str = ""
+        self,
+        source: BoxItem,
+        target: BoxItem,
+        label: str = "",
+        label_position: float = DEFAULT_LABEL_POSITION,
     ) -> ArrowItem | None:
         """Connect two boxes. Returns None for a self-connection or a duplicate."""
         if source is target:
             return None
         if any(arrow.target is target for arrow in source.arrows if arrow.source is source):
             return None
-        arrow = ArrowItem(source, target, label)
+        arrow = ArrowItem(source, target, label, label_position)
         self.push(AddArrowCommand(self, arrow))
         return arrow
 
@@ -145,6 +156,17 @@ class DiagramScene(QGraphicsScene):
         before = item.label.toPlainText()
         if text != before:
             self.push(RenameCommand(item, before, text))
+
+    def move_label(self, arrow: ArrowItem, position: float) -> None:
+        """Slide an arrow's label to ``position`` (0 at the start, 1 at the tip)."""
+        before = arrow.label_position
+        arrow.set_label_position(position)
+        if arrow.label_position != before:
+            self.push(MoveLabelCommand(arrow, before, arrow.label_position))
+
+    def label_moved(self, arrow: ArrowItem, before: float, after: float) -> None:
+        """Record a label the user finished dragging; it is already in place."""
+        self.push(MoveLabelCommand(arrow, before, after))
 
     def label_edited(self, owner, before: str, after: str) -> None:
         """Record text the user finished typing; it is already shown."""
@@ -188,6 +210,7 @@ class DiagramScene(QGraphicsScene):
         arrow.source.arrows.append(arrow)
         arrow.target.arrows.append(arrow)
         self.addItem(arrow)
+        self.addItem(arrow.label)
         arrow.update_path()
         partner = arrow.reverse()
         if partner is not None:
@@ -197,6 +220,7 @@ class DiagramScene(QGraphicsScene):
         arrow.source.arrows.remove(arrow)
         arrow.target.arrows.remove(arrow)
         self._arrows.remove(arrow)
+        self.removeItem(arrow.label)
         self.removeItem(arrow)
         partner = arrow.reverse()
         if partner is not None:
@@ -210,11 +234,9 @@ class DiagramScene(QGraphicsScene):
 
     def _owner_at(self, pos: QPointF, kind: type):
         for item in self.items(pos):
-            if isinstance(item, kind):
-                return item
-            parent = item.parentItem()
-            if isinstance(parent, kind):
-                return parent
+            owner = item.owner if isinstance(item, EditableLabel) else item
+            if isinstance(owner, kind):
+                return owner
         return None
 
     def is_editing_text(self) -> bool:

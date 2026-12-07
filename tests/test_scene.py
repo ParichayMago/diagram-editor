@@ -104,12 +104,11 @@ def test_arrow_label_stays_at_midpoint_and_is_clickable(scene):
         start, end = arrow.endpoints()
         label_rect = arrow.label.sceneBoundingRect()
         assert (label_rect.center() - (start + end) / 2).manhattanLength() < 1
-        assert arrow.boundingRect().contains(label_rect)
-        assert arrow.shape().contains(label_rect.topLeft() + QPointF(2, 2))
-        assert arrow.shape().contains(label_rect.center())
+        assert scene.arrow_at(label_rect.topLeft() + QPointF(2, 2)) is arrow
+        assert scene.arrow_at(label_rect.center()) is arrow
 
     arrow.text = "a considerably longer label for the order events topic"
     start, end = arrow.endpoints()
     label_rect = arrow.label.sceneBoundingRect()
     assert (label_rect.center() - (start + end) / 2).manhattanLength() < 1
-    assert arrow.boundingRect().contains(label_rect)
+    assert scene.arrow_at(label_rect.topLeft() + QPointF(2, 2)) is arrow
