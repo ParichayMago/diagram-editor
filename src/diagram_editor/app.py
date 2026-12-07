@@ -1,17 +1,33 @@
 from __future__ import annotations
 
+import argparse
+import os
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter
-from PySide6.QtWidgets import QApplication, QGraphicsView, QMainWindow, QToolBar
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QGraphicsView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QToolBar,
+)
 
+from diagram_editor import document
+from diagram_editor.items import EditableLabel
 from diagram_editor.scene import DiagramScene, Mode
 
 MIN_ZOOM = 0.1
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.15
 NEW_BOX_OFFSET = 30.0
+SHOW_ALL_MARGIN = 40.0
+STATUS_TIMEOUT_MS = 5000
+FILE_FILTER = "Diagrams (*.json);;All files (*)"
 
 
 class DiagramView(QGraphicsView):
@@ -35,6 +51,23 @@ class DiagramView(QGraphicsView):
 
     def reset_zoom(self) -> None:
         self.resetTransform()
+
+    def show_all(self) -> None:
+        """Centre on the diagram, zooming out if it doesn't fit at actual size."""
+        self.reset_zoom()
+        bounds = self.scene().itemsBoundingRect()
+        if bounds.isEmpty():
+            self.centerOn(0, 0)
+            return
+        bounds = bounds.adjusted(
+            -SHOW_ALL_MARGIN, -SHOW_ALL_MARGIN, SHOW_ALL_MARGIN, SHOW_ALL_MARGIN
+        )
+        viewport = self.viewport().rect()
+        if bounds.width() > viewport.width() or bounds.height() > viewport.height():
+            self.fitInView(bounds, Qt.KeepAspectRatio)
+            if self.zoom() < MIN_ZOOM:
+                self.zoom_by(1.0)
+        self.centerOn(bounds.center())
 
     def visible_center(self) -> QPointF:
         return self.mapToScene(self.viewport().rect().center())
@@ -60,16 +93,174 @@ class DiagramView(QGraphicsView):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Diagram Editor")
         self.resize(1200, 800)
+        self.file_path: Path | None = None
 
         self.scene = DiagramScene(self)
         self.view = DiagramView(self.scene, self)
         self.setCentralWidget(self.view)
 
+        self._hint = QLabel(self)
+        self.statusBar().addWidget(self._hint, 1)
+
+        self._build_file_menu()
         self._build_toolbar()
         self.scene.mode_changed.connect(self._on_mode_changed)
         self._on_mode_changed(self.scene.mode)
+        self.scene.contents_changed.connect(lambda: self.setWindowModified(True))
+        self._update_title()
+
+    # Files
+
+    def _build_file_menu(self) -> None:
+        menu = self.menuBar().addMenu("&File")
+        self.new_action = QAction("&New", self, shortcut=QKeySequence.New)
+        self.new_action.triggered.connect(self.new_diagram)
+        self.open_action = QAction("&Open…", self, shortcut=QKeySequence.Open)
+        self.open_action.triggered.connect(lambda: self.open_diagram())
+        self.save_action = QAction("&Save", self, shortcut=QKeySequence.Save)
+        self.save_action.triggered.connect(self.save)
+        self.save_as_action = QAction("Save &As…", self, shortcut=QKeySequence("Ctrl+Shift+S"))
+        self.save_as_action.triggered.connect(self.save_as)
+        self.quit_action = QAction("&Quit", self, shortcut=QKeySequence.Quit)
+        self.quit_action.triggered.connect(self.close)
+        for action in (self.new_action, self.open_action):
+            menu.addAction(action)
+        menu.addSeparator()
+        for action in (self.save_action, self.save_as_action):
+            menu.addAction(action)
+        menu.addSeparator()
+        menu.addAction(self.quit_action)
+
+    def _update_title(self) -> None:
+        name = self.file_path.name if self.file_path else "Untitled"
+        self.setWindowTitle(f"{name}[*] — Diagram Editor")
+
+    def _set_clean(self, path: Path | None) -> None:
+        self.file_path = path
+        self.setWindowModified(False)
+        self._update_title()
+
+    def new_diagram(self) -> bool:
+        if not self.maybe_save():
+            return False
+        self.scene.clear_diagram()
+        self.view.reset_zoom()
+        self.view.centerOn(0, 0)
+        self._set_clean(None)
+        return True
+
+    def open_diagram(self, path: str | os.PathLike | None = None) -> bool:
+        """Open ``path``, or ask for a file. Returns True if a diagram was loaded."""
+        if not self.maybe_save():
+            return False
+        if path is None:
+            path = self.ask_open_path()
+            if path is None:
+                return False
+        return self.load(path)
+
+    def load(self, path: str | os.PathLike) -> bool:
+        """Load ``path`` without asking about unsaved changes."""
+        path = Path(path)
+        try:
+            document.load_file(self.scene, path)
+        except document.DiagramFileError as error:
+            self.show_error(f"Could not open {path.name}", str(error))
+            return False
+        self._set_clean(path.resolve())
+        self.view.show_all()
+        self.statusBar().showMessage(f"Opened {path}", STATUS_TIMEOUT_MS)
+        return True
+
+    def start_new_file(self, path: str | os.PathLike) -> None:
+        """Begin an empty diagram that will be saved to ``path``."""
+        self.scene.clear_diagram()
+        self._set_clean(Path(path).resolve())
+        self.statusBar().showMessage(
+            f"{path} does not exist yet; it will be created when you save.",
+            STATUS_TIMEOUT_MS,
+        )
+
+    def save(self) -> bool:
+        if self.file_path is None:
+            return self.save_as()
+        return self._write(self.file_path)
+
+    def save_as(self) -> bool:
+        path = self.ask_save_path()
+        if path is None:
+            return False
+        return self._write(path)
+
+    def _write(self, path: Path) -> bool:
+        self._finish_label_editing()
+        try:
+            document.save_file(self.scene, path)
+        except document.DiagramFileError as error:
+            self.show_error(f"Could not save {path.name}", str(error))
+            return False
+        self._set_clean(Path(path).resolve())
+        self.statusBar().showMessage(f"Saved {path}", STATUS_TIMEOUT_MS)
+        return True
+
+    def _finish_label_editing(self) -> None:
+        focus = self.scene.focusItem()
+        if isinstance(focus, EditableLabel):
+            focus.finish_editing()
+
+    def maybe_save(self) -> bool:
+        """Offer to save unsaved changes. Returns False if the user cancelled."""
+        if not self.isWindowModified():
+            return True
+        answer = self.ask_save_changes()
+        if answer == QMessageBox.Save:
+            return self.save()
+        return answer == QMessageBox.Discard
+
+    def closeEvent(self, event) -> None:
+        if self.maybe_save():
+            event.accept()
+        else:
+            event.ignore()
+
+    # Dialogs, kept separate so tests can replace them.
+
+    def _dialog_dir(self) -> str:
+        return str(self.file_path.parent) if self.file_path else str(Path.cwd())
+
+    def ask_open_path(self) -> Path | None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Diagram", self._dialog_dir(), FILE_FILTER
+        )
+        return Path(path) if path else None
+
+    def ask_save_path(self) -> Path | None:
+        start = str(self.file_path) if self.file_path else str(
+            Path(self._dialog_dir()) / f"untitled{document.FILE_SUFFIX}"
+        )
+        path, _ = QFileDialog.getSaveFileName(self, "Save Diagram", start, FILE_FILTER)
+        if not path:
+            return None
+        path = Path(path)
+        if not path.suffix:
+            path = path.with_suffix(document.FILE_SUFFIX)
+        return path
+
+    def ask_save_changes(self):
+        name = self.file_path.name if self.file_path else "Untitled"
+        return QMessageBox.warning(
+            self,
+            "Unsaved Changes",
+            f"Save changes to {name} before continuing?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+
+    def show_error(self, title: str, message: str) -> None:
+        QMessageBox.critical(self, title, message)
+
+    # Editing
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("Tools", self)
@@ -135,14 +326,42 @@ class MainWindow(QMainWindow):
                 "Double-click the canvas to add a box, double-click a box or arrow to "
                 "label it, Shift-drag between boxes to connect them."
             )
-        self.statusBar().showMessage(hint)
+        self._hint.setText(hint)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="diagram-editor", description="Draw architecture diagrams."
+    )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        help="diagram to open; if it does not exist it is created when you save",
+    )
+    # Qt removes the options it understands (such as -platform) before this runs.
+    return parser.parse_args(argv[1:])
+
+
+def create_window(argv: list[str]) -> MainWindow:
+    """Show the main window, opening the file named on the command line if any."""
+    args = parse_args(argv)
+    window = MainWindow()
+    window.show()
+    if args.file:
+        if Path(args.file).exists():
+            window.load(args.file)
+        else:
+            window.start_new_file(args.file)
+    return window
 
 
 def main(argv: list[str] | None = None) -> int:
-    app = QApplication(sys.argv if argv is None else argv)
+    argv = sys.argv if argv is None else argv
+    if any(arg in ("-h", "--help") for arg in argv[1:]):
+        parse_args(argv)  # prints usage and exits, without needing a display
+    app = QApplication(argv)
     app.setApplicationName("Diagram Editor")
-    window = MainWindow()
-    window.show()
+    window = create_window(app.arguments())  # noqa: F841 - keeps the window alive
     return app.exec()
 
 

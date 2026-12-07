@@ -41,6 +41,13 @@ ARROW_LABEL_BORDER = QColor("#e2e8f0")
 ARROW_LABEL_TEXT = QColor("#2d3748")
 
 
+def notify_changed(item: QGraphicsItem) -> None:
+    """Tell the item's scene that saved content changed."""
+    scene = item.scene()
+    if scene is not None and hasattr(scene, "mark_changed"):
+        scene.mark_changed()
+
+
 class EditableLabel(QGraphicsTextItem):
     """Text owned by a box or arrow that is edited in place."""
 
@@ -48,6 +55,7 @@ class EditableLabel(QGraphicsTextItem):
         super().__init__(owner)
         self._owner = owner
         self._stop_editing_state()
+        self.document().contentsChanged.connect(lambda: notify_changed(self))
 
     def is_editing(self) -> bool:
         return bool(self.textInteractionFlags() & Qt.TextEditorInteraction)
@@ -102,8 +110,9 @@ class ArrowLabel(EditableLabel):
 class BoxItem(QGraphicsItem):
     """A named box. Its position is the centre of the box."""
 
-    def __init__(self, name: str = "") -> None:
+    def __init__(self, name: str = "", box_id: str = "") -> None:
         super().__init__()
+        self.box_id = box_id
         self.setFlags(
             QGraphicsItem.ItemIsMovable
             | QGraphicsItem.ItemIsSelectable
@@ -182,6 +191,7 @@ class BoxItem(QGraphicsItem):
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
+            notify_changed(self)
             for arrow in self.arrows:
                 arrow.update_path()
         return super().itemChange(change, value)

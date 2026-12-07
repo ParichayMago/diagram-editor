@@ -24,6 +24,9 @@ class DiagramScene(QGraphicsScene):
     """
 
     mode_changed = Signal(Mode)
+    # Emitted whenever something that gets saved changes: boxes or arrows
+    # added or removed, a box moved, or a name or label edited.
+    contents_changed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -33,6 +36,10 @@ class DiagramScene(QGraphicsScene):
         self._mode = Mode.SELECT
         self._pending_source: BoxItem | None = None
         self._pending_line: QGraphicsLineItem | None = None
+        # Kept in creation order so saved files list items in a stable order.
+        self._boxes: list[BoxItem] = []
+        self._arrows: list[ArrowItem] = []
+        self._next_box_number = 1
 
     # Model operations
 
@@ -48,21 +55,47 @@ class DiagramScene(QGraphicsScene):
         self.mode_changed.emit(mode)
 
     def boxes(self) -> list[BoxItem]:
-        return [item for item in self.items() if isinstance(item, BoxItem)]
+        return list(self._boxes)
 
     def arrows(self) -> list[ArrowItem]:
-        return [item for item in self.items() if isinstance(item, ArrowItem)]
+        return list(self._arrows)
+
+    def mark_changed(self) -> None:
+        self.contents_changed.emit()
+
+    def clear_diagram(self) -> None:
+        self._cancel_pending_connection()
+        self.set_mode(Mode.SELECT)
+        for box in list(self._boxes):
+            self.remove_box(box)
+        self._next_box_number = 1
+
+    def _new_box_id(self) -> str:
+        used = {box.box_id for box in self._boxes}
+        while True:
+            box_id = f"box-{self._next_box_number}"
+            self._next_box_number += 1
+            if box_id not in used:
+                return box_id
 
     def add_box(
-        self, pos: QPointF, name: str = "", edit: bool = False
+        self,
+        pos: QPointF,
+        name: str = "",
+        edit: bool = False,
+        box_id: str | None = None,
+        select: bool = True,
     ) -> BoxItem:
-        box = BoxItem(name)
+        box = BoxItem(name, box_id or self._new_box_id())
         box.setPos(pos)
         self.addItem(box)
-        self.clearSelection()
-        box.setSelected(True)
+        self._boxes.append(box)
+        if select:
+            self.clearSelection()
+            box.setSelected(True)
         if edit:
             box.start_editing()
+        self.mark_changed()
         return box
 
     def add_arrow(
@@ -77,20 +110,28 @@ class DiagramScene(QGraphicsScene):
         source.arrows.append(arrow)
         target.arrows.append(arrow)
         self.addItem(arrow)
+        self._arrows.append(arrow)
+        self.mark_changed()
         return arrow
 
     def remove_arrow(self, arrow: ArrowItem) -> None:
         for box in (arrow.source, arrow.target):
             if arrow in box.arrows:
                 box.arrows.remove(arrow)
+        if arrow in self._arrows:
+            self._arrows.remove(arrow)
         if arrow.scene() is self:
             self.removeItem(arrow)
+        self.mark_changed()
 
     def remove_box(self, box: BoxItem) -> None:
         for arrow in list(box.arrows):
             self.remove_arrow(arrow)
+        if box in self._boxes:
+            self._boxes.remove(box)
         if box.scene() is self:
             self.removeItem(box)
+        self.mark_changed()
 
     def delete_selected(self) -> None:
         selected = self.selectedItems()

@@ -1,0 +1,187 @@
+"""Reading and writing diagram files.
+
+A diagram is stored as UTF-8 JSON::
+
+    {
+      "format": "diagram-editor",
+      "version": 1,
+      "boxes": [{"id": "box-1", "name": "api-gateway", "x": 0.0, "y": 0.0}],
+      "arrows": [{"source": "box-1", "target": "box-2", "label": "POST /orders"}]
+    }
+
+Box positions are the box centres. Box ids are kept across saves, and items
+are written in the order they were created, so re-saving a diagram after a
+small edit gives a small diff.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QPointF
+
+from diagram_editor.scene import DiagramScene
+
+FORMAT_NAME = "diagram-editor"
+FORMAT_VERSION = 1
+FILE_SUFFIX = ".json"
+
+
+class DiagramFileError(Exception):
+    """A diagram file could not be read or written."""
+
+
+def to_dict(scene: DiagramScene) -> dict[str, Any]:
+    return {
+        "format": FORMAT_NAME,
+        "version": FORMAT_VERSION,
+        "boxes": [
+            {
+                "id": box.box_id,
+                "name": box.name,
+                "x": round(box.pos().x(), 2),
+                "y": round(box.pos().y(), 2),
+            }
+            for box in scene.boxes()
+        ],
+        "arrows": [
+            {
+                "source": arrow.source.box_id,
+                "target": arrow.target.box_id,
+                "label": arrow.text,
+            }
+            for arrow in scene.arrows()
+        ],
+    }
+
+
+def to_json(data: dict[str, Any]) -> str:
+    """Format a diagram with one box or arrow per line, so edits diff line by line."""
+
+    def dump(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    def items(key: str) -> str:
+        entries = data.get(key, [])
+        if not entries:
+            return "[]"
+        return "[\n" + ",\n".join(f"    {dump(entry)}" for entry in entries) + "\n  ]"
+
+    return (
+        "{\n"
+        f'  "format": {dump(data["format"])},\n'
+        f'  "version": {dump(data["version"])},\n'
+        f'  "boxes": {items("boxes")},\n'
+        f'  "arrows": {items("arrows")}\n'
+        "}\n"
+    )
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise DiagramFileError(message)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate(data: Any) -> None:
+    """Raise DiagramFileError unless ``data`` is a diagram this version can load."""
+    _require(isinstance(data, dict), "The file does not contain a diagram.")
+    _require(data.get("format") == FORMAT_NAME, "The file is not a diagram-editor diagram.")
+    version = data.get("version")
+    _require(_is_number(version), "The file has no format version.")
+    _require(
+        version <= FORMAT_VERSION,
+        f"The file uses format version {version}, which is newer than this "
+        f"program supports ({FORMAT_VERSION}).",
+    )
+    boxes = data.get("boxes", [])
+    arrows = data.get("arrows", [])
+    _require(isinstance(boxes, list), '"boxes" must be a list.')
+    _require(isinstance(arrows, list), '"arrows" must be a list.')
+
+    ids: set[str] = set()
+    for i, box in enumerate(boxes, start=1):
+        where = f"Box {i}"
+        _require(isinstance(box, dict), f"{where} is not an object.")
+        box_id = box.get("id")
+        _require(isinstance(box_id, str) and box_id != "", f"{where} has no id.")
+        _require(box_id not in ids, f'{where} reuses the id "{box_id}".')
+        ids.add(box_id)
+        _require(isinstance(box.get("name", ""), str), f"{where} has a name that is not text.")
+        _require(
+            _is_number(box.get("x")) and _is_number(box.get("y")),
+            f"{where} has no valid position.",
+        )
+
+    for i, arrow in enumerate(arrows, start=1):
+        where = f"Arrow {i}"
+        _require(isinstance(arrow, dict), f"{where} is not an object.")
+        for end in ("source", "target"):
+            _require(
+                arrow.get(end) in ids,
+                f'{where} points to a box that does not exist ({end} "{arrow.get(end)}").',
+            )
+        _require(
+            arrow["source"] != arrow["target"], f"{where} connects a box to itself."
+        )
+        _require(
+            isinstance(arrow.get("label", ""), str), f"{where} has a label that is not text."
+        )
+
+
+def load_dict(scene: DiagramScene, data: Any) -> None:
+    """Replace the scene's contents with ``data``. The scene is untouched if it is invalid."""
+    validate(data)
+    scene.clear_diagram()
+    by_id = {}
+    for box in data.get("boxes", []):
+        by_id[box["id"]] = scene.add_box(
+            QPointF(box["x"], box["y"]),
+            box.get("name", ""),
+            box_id=box["id"],
+            select=False,
+        )
+    for arrow in data.get("arrows", []):
+        scene.add_arrow(
+            by_id[arrow["source"]], by_id[arrow["target"]], arrow.get("label", "")
+        )
+
+
+def load_file(scene: DiagramScene, path: str | os.PathLike) -> None:
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise DiagramFileError(f"Could not read {path}: {error}") from error
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise DiagramFileError(
+            f"The file is not valid JSON (line {error.lineno}, column {error.colno})."
+        ) from error
+    load_dict(scene, data)
+
+
+def save_file(scene: DiagramScene, path: str | os.PathLike) -> None:
+    """Write the diagram, replacing the file only once the new contents are fully written."""
+    path = Path(path)
+    text = to_json(to_dict(scene))
+    temp_path = path.with_name(f".{path.name}.saving")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except OSError as error:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise DiagramFileError(f"Could not save {path}: {error}") from error

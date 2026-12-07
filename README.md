@@ -10,7 +10,9 @@ python3 -m venv .venv
 ## Run
 
 ```sh
-.venv/bin/diagram-editor        # or: .venv/bin/python -m diagram_editor
+.venv/bin/diagram-editor                 # start with an empty diagram
+.venv/bin/diagram-editor orders.json     # open orders.json (created on first save if missing)
+.venv/bin/python -m diagram_editor orders.json
 ```
 
 ## Using it
@@ -22,6 +24,27 @@ python3 -m venv .venv
 - **Connect**: Shift-drag from one box to another, or switch to *Connect* mode (C) and drag. Esc goes back to *Select*.
 - **Delete**: select boxes or arrows and press Delete. Deleting a box removes its arrows.
 - **Zoom**: Ctrl+scroll wheel, Ctrl+= / Ctrl+- / Ctrl+0.
+- **Files**: *File* menu or Ctrl+N (new), Ctrl+O (open), Ctrl+S (save), Ctrl+Shift+S (save as). You're asked before unsaved changes are thrown away.
+
+## File format
+
+Diagrams are saved as readable JSON, so they diff well in version control:
+
+```json
+{
+  "format": "diagram-editor",
+  "version": 1,
+  "boxes": [
+    {"id": "box-1", "name": "api-gateway", "x": -300.0, "y": 0.0},
+    {"id": "box-2", "name": "orders-service", "x": 0.0, "y": 0.0}
+  ],
+  "arrows": [
+    {"source": "box-1", "target": "box-2", "label": "POST /orders"}
+  ]
+}
+```
+
+`x` and `y` are the centre of the box. Box ids stay the same across saves, and items keep their order, so a small edit produces a small diff.
 
 ## Tests
 
