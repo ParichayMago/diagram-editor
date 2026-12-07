@@ -27,6 +27,8 @@ from diagram_editor.items import (
     BoxItem,
     EditableLabel,
     RegionItem,
+    around_inner_frame,
+    region_margins,
 )
 from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM, choose_label_spots, layered_layout
 
@@ -35,6 +37,12 @@ SCENE_EXTENT = 20000.0
 # wider than needed the gaps between columns get while labels don't fit.
 LABEL_STEPS = 64
 LABEL_SPREADS = (1.0, 1.4, 2.0, 3.0)
+
+
+_INNER = around_inner_frame(QRectF(0, 0, 0, 0))
+# How far a region's frame stands off a region inside it: at the sides and
+# bottom, and above.
+INNER_FRAME_MARGINS = (_INNER.right(), -_INNER.top())
 
 
 def _same_place(a: QPointF, b: QPointF) -> bool:
@@ -270,6 +278,19 @@ class DiagramScene(QGraphicsScene):
                 self.push(DeleteCommand(self, [], [], [region]))
         self.undo_stack.endMacro()
 
+    def inner_regions(self, region: RegionItem) -> list[RegionItem]:
+        """The regions directly inside ``region``: those whose boxes are all among
+        its boxes, and that aren't inside another such region."""
+        mine = set(region.members)
+        inside = [
+            other for other in self._regions
+            if other is not region and set(other.members) < mine
+        ]
+        return [
+            r for r in inside
+            if not any(set(r.members) < set(o.members) for o in inside)
+        ]
+
     def nesting_height(self, region: RegionItem) -> int:
         """How many levels of regions lie inside ``region``: those whose boxes are
         all among its boxes, and fewer."""
@@ -319,6 +340,9 @@ class DiagramScene(QGraphicsScene):
         Pinned boxes stay exactly where they are and the rest is arranged around
         them; with any pinned, the diagram is not re-centred.
 
+        The boxes of each region are kept together in its frame, with no other
+        box inside it; frames overlap only where one region is inside another.
+
         ``direction`` defaults to the one the diagram last used, and becomes the
         diagram's direction from now on.
 
@@ -348,6 +372,15 @@ class DiagramScene(QGraphicsScene):
         ]
         pairs = [(index[a.source], index[a.target]) for a in arrows]
         pins = {i: (box.pos().x(), box.pos().y()) for i, box in enumerate(boxes) if box.pinned}
+        regions = [
+            (
+                [index[box] for box in region.members],
+                *region_margins(self.nesting_height(region)),
+                region.min_width(),
+                *INNER_FRAME_MARGINS,
+            )
+            for region in self._regions
+        ]
 
         # Try the layout in place, widening the gaps between columns while some
         # label still has no clear spot, then put everything back for the command.
@@ -355,7 +388,7 @@ class DiagramScene(QGraphicsScene):
             for spread in LABEL_SPREADS:
                 result = layered_layout(
                     [(box.rect().width(), box.rect().height()) for box in boxes],
-                    pairs, label_sizes, spread, direction, pins,
+                    pairs, label_sizes, spread, direction, pins, regions,
                 )
                 new_bounds = QRectF()
                 for box, (x, y) in zip(boxes, result.centers):

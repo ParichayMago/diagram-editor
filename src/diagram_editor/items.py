@@ -355,6 +355,25 @@ class BoxItem(QGraphicsItem):
         return super().itemChange(change, value)
 
 
+def region_margins(levels: int) -> tuple[float, float]:
+    """How far a region's frame stands off its boxes at the sides and bottom, and
+    above them (room for its title bar and, in each level of regions inside it,
+    another), given how many levels of regions lie inside it."""
+    pad = REGION_PADDING + REGION_NESTING_STEP * levels
+    return pad, pad + REGION_TITLE_HEIGHT + levels * (REGION_TITLE_HEIGHT - REGION_NESTING_STEP + 4)
+
+
+def around_inner_frame(frame: QRectF) -> QRectF:
+    """The least a frame holding the frame ``frame`` of a region inside it must cover."""
+    return frame.adjusted(
+        -REGION_NESTING_STEP, -(REGION_TITLE_HEIGHT + 4), REGION_NESTING_STEP, REGION_NESTING_STEP
+    )
+
+
+# Space left beside a region's name inside its frame.
+REGION_TITLE_ROOM = 24.0
+
+
 class RegionItem(QGraphicsItem):
     """A named frame drawn around a group of boxes, such as a team or a network zone.
 
@@ -388,6 +407,10 @@ class RegionItem(QGraphicsItem):
     def name(self, value: str) -> None:
         self.label.setPlainText(value)
 
+    def min_width(self) -> float:
+        """The least width the frame has, so that its name fits."""
+        return self.label.boundingRect().width() + REGION_TITLE_ROOM
+
     def frame(self) -> QRectF:
         """The frame, in scene coordinates."""
         return QRectF(self._rect)
@@ -399,21 +422,27 @@ class RegionItem(QGraphicsItem):
         scene = self.scene()
         return scene.nesting_height(self) if hasattr(scene, "nesting_height") else 0
 
+    def compute_frame(self) -> QRectF:
+        """Where the frame goes: around the boxes, and around the frames of the
+        regions inside it, which can stick out where a long name widens them."""
+        if not self.members:
+            return QRectF()
+        around = QRectF()
+        for box in self.members:
+            around = around.united(box.scene_rect())
+        pad, top = region_margins(self._nesting_height())
+        rect = around.adjusted(-pad, -top, pad, pad)
+        scene = self.scene()
+        if hasattr(scene, "inner_regions"):
+            for inner in scene.inner_regions(self):
+                rect = rect.united(around_inner_frame(inner.compute_frame()))
+        rect.setWidth(max(rect.width(), self.min_width()))
+        return rect
+
     def refit(self) -> None:
         """Fit the frame around the boxes, and the name inside the frame's title bar."""
-        if not self.members:
-            rect = QRectF()
-        else:
-            around = QRectF()
-            for box in self.members:
-                around = around.united(box.scene_rect())
-            levels = self._nesting_height()
-            pad = REGION_PADDING + REGION_NESTING_STEP * levels
-            # Room above for this frame's title bar and, in each level inside it, another.
-            top = pad + REGION_TITLE_HEIGHT + levels * (REGION_TITLE_HEIGHT - REGION_NESTING_STEP + 4)
-            rect = around.adjusted(-pad, -top, pad, pad)
+        rect = self.compute_frame()
         text = self.label.boundingRect()
-        rect.setWidth(max(rect.width(), text.width() + 24.0) if self.members else 0.0)
         if rect != self._rect:
             self.prepareGeometryChange()
             self._rect = rect
