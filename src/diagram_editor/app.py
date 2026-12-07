@@ -224,12 +224,13 @@ class MainWindow(QMainWindow):
             direction_menu.addAction(action)
 
     def _refresh_pin_action(self, *_args) -> None:
-        boxes = self.scene.selected_boxes()
+        items = self.scene.selected_pinnable()
         verb = self.scene.pin_verb()
         self.pin_action.setText(verb)
-        self.pin_action.setEnabled(bool(boxes))
+        self.pin_action.setEnabled(bool(items))
         self.pin_action.setToolTip(
-            f"{verb} the selected boxes: Layout leaves pinned boxes where they are (Ctrl+P)"
+            f"{verb} the selected boxes and regions: Layout leaves pinned boxes, and "
+            "the frame and boxes of a pinned region, where they are (Ctrl+P)"
         )
 
     def _refresh_region_actions(self, *_args) -> None:

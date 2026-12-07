@@ -187,37 +187,46 @@ class DiagramScene(QGraphicsScene):
         if moves:
             self.push(MoveCommand(moves))
 
-    def set_pinned(self, boxes: list[BoxItem], pinned: bool) -> None:
-        """Pin or unpin boxes; those already as asked are left out of the edit."""
-        changing = [box for box in boxes if box.pinned != pinned]
+    def set_pinned(self, items: list[BoxItem | RegionItem], pinned: bool) -> None:
+        """Pin or unpin boxes and regions; those already as asked are left out of the edit."""
+        changing = [item for item in items if item.pinned != pinned]
         if changing:
             self.push(PinCommand(changing, pinned))
+
+    def is_held(self, box: BoxItem) -> bool:
+        """Whether Layout leaves ``box`` where it is: it is pinned, or it is in a pinned region."""
+        return box.pinned or any(region.pinned for region in box.regions)
 
     def selected_boxes(self) -> list[BoxItem]:
         selected = set(self.selectedItems())
         return [box for box in self._boxes if box in selected]
 
+    def selected_pinnable(self) -> list[BoxItem | RegionItem]:
+        """The selected boxes and regions."""
+        return [*self.selected_boxes(), *self.selected_regions()]
+
     def pin_verb(self) -> str:
-        """"Unpin" when every selected box is pinned, otherwise "Pin"."""
-        boxes = self.selected_boxes()
-        return "Unpin" if boxes and all(box.pinned for box in boxes) else "Pin"
+        """"Unpin" when every selected box and region is pinned, otherwise "Pin"."""
+        items = self.selected_pinnable()
+        return "Unpin" if items and all(item.pinned for item in items) else "Pin"
 
     def toggle_pin_selected(self) -> None:
-        """Pin the selected boxes, or unpin them if they are all pinned already."""
-        boxes = self.selected_boxes()
-        if boxes:
-            self.set_pinned(boxes, not all(box.pinned for box in boxes))
+        """Pin the selected boxes and regions, or unpin them if they are all pinned already."""
+        items = self.selected_pinnable()
+        if items:
+            self.set_pinned(items, not all(item.pinned for item in items))
 
     # Regions
 
     def add_region(
-        self, boxes: list[BoxItem], name: str = "", edit: bool = False
+        self, boxes: list[BoxItem], name: str = "", edit: bool = False, pinned: bool = False
     ) -> RegionItem | None:
         """Frame ``boxes`` in a new region. Returns None if there are none."""
         members = [box for box in self._boxes if box in set(boxes)]
         if not members:
             return None
         region = RegionItem(members, name)
+        region.pinned = pinned
         self.push(AddRegionCommand(self, region, naming=edit))
         if edit:
             self.clearSelection()
@@ -337,8 +346,9 @@ class DiagramScene(QGraphicsScene):
         """Arrange every box in columns following the arrows, left to right or
         (``direction`` "top-to-bottom") in rows from top to bottom.
 
-        Pinned boxes stay exactly where they are and the rest is arranged around
-        them; with any pinned, the diagram is not re-centred.
+        Pinned boxes, and every box in a pinned region, stay exactly where they
+        are and the rest is arranged around them; with any pinned, the diagram is
+        not re-centred.
 
         The boxes of each region are kept together in its frame, with no other
         box inside it; frames overlap only where one region is inside another.
@@ -371,7 +381,7 @@ class DiagramScene(QGraphicsScene):
             for arrow in arrows
         ]
         pairs = [(index[a.source], index[a.target]) for a in arrows]
-        pins = {i: (box.pos().x(), box.pos().y()) for i, box in enumerate(boxes) if box.pinned}
+        pins = {i: (box.pos().x(), box.pos().y()) for i, box in enumerate(boxes) if self.is_held(box)}
         regions = [
             (
                 [index[box] for box in region.members],
@@ -731,6 +741,7 @@ class DiagramScene(QGraphicsScene):
                 actions[menu.addAction("Remove from Region")] = self.remove_selected_from_regions
         else:
             actions = {
+                menu.addAction(self.pin_verb()): self.toggle_pin_selected,
                 menu.addAction("Rename Region"): region.start_editing,
                 menu.addAction("Delete Region"): self.delete_selected,
             }

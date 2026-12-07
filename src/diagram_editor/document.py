@@ -19,7 +19,8 @@ out for the default, left to right. ``route`` lists the points an arrow bends th
 out for straight arrows. A box that Layout must leave where it is has
 ``"pinned": true``; it is left out for boxes that aren't pinned. ``regions`` lists
 the named frames drawn around groups of boxes, each as ``{"name": ..., "boxes":
-[box ids]}``; it is left out when there are none. Box ids are kept across saves, and items
+[box ids]}``, with ``"pinned": true`` when Layout must leave the frame and its
+boxes where they are; it is left out when there are none. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
 """
@@ -57,13 +58,7 @@ def to_dict(scene: DiagramScene) -> dict[str, Any]:
         data["layout_direction"] = scene.layout_direction
     if scene.regions():
         order = scene.boxes()
-        data["regions"] = [
-            {
-                "name": region.name,
-                "boxes": [box.box_id for box in order if box in region.members],
-            }
-            for region in scene.regions()
-        ]
+        data["regions"] = [_region_dict(region, order) for region in scene.regions()]
     return data
 
 
@@ -75,6 +70,16 @@ def _box_dict(box) -> dict[str, Any]:
         "y": round(box.pos().y(), 2),
     }
     if box.pinned:
+        entry["pinned"] = True
+    return entry
+
+
+def _region_dict(region, order) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": region.name,
+        "boxes": [box.box_id for box in order if box in region.members],
+    }
+    if region.pinned:
         entry["pinned"] = True
     return entry
 
@@ -186,6 +191,10 @@ def validate(data: Any) -> None:
                 f'{where} lists a box that does not exist ("{box_id}").',
             )
         _require(len(set(members)) == len(members), f"{where} lists a box more than once.")
+        _require(
+            isinstance(region.get("pinned", False), bool),
+            f'{where} has a "pinned" that is not true or false.',
+        )
 
     for i, arrow in enumerate(arrows, start=1):
         where = f"Arrow {i}"
@@ -241,7 +250,11 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
         if added is not None and arrow.get("route"):
             added.set_waypoints(QPointF(x, y) for x, y in arrow["route"])
     for region in data.get("regions", []):
-        scene.add_region([by_id[box_id] for box_id in region["boxes"]], region.get("name", ""))
+        scene.add_region(
+            [by_id[box_id] for box_id in region["boxes"]],
+            region.get("name", ""),
+            pinned=region.get("pinned", False),
+        )
     # Opening a file is not an edit; it starts a fresh history.
     scene.undo_stack.clear()
 

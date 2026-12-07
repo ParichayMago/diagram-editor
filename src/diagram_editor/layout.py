@@ -582,6 +582,8 @@ class _Cluster:
     routes: dict[int, list[tuple[float, float]]]
     size: tuple[float, float]
     backward: int
+    # Where the middle of the frame is, in the coordinates the boxes were laid out in.
+    middle: tuple[float, float] = (0.0, 0.0)
 
 
 def _layout_regions(
@@ -689,7 +691,15 @@ def _layout_regions(
 
     def build(members: frozenset[int]) -> _Cluster:
         _, pad, top, min_width, inner_side, inner_top = kept[members]
-        boxes, routes, backward, inner = level(members, children[members], {})
+        if all(box in pins for box in members):
+            # Everything in it is held where it is, so the region is too: its
+            # frame is wherever those boxes put it, and nothing is laid out inside.
+            held = [build(child) for child in children[members]]
+            boxes = {box: pins[box] for box in members}
+            routes, backward = {}, 0
+            inner = [(cluster.middle, cluster.size) for cluster in held]
+        else:
+            boxes, routes, backward, inner = level(members, children[members], {})
         lefts = [x - sizes[b][0] / 2 for b, (x, _) in boxes.items()]
         rights = [x + sizes[b][0] / 2 for b, (x, _) in boxes.items()]
         tops = [y - sizes[b][1] / 2 for b, (_, y) in boxes.items()]
@@ -711,6 +721,7 @@ def _layout_regions(
             },
             (right - left, frame_bottom - frame_top),
             backward,
+            middle,
         )
 
     boxes, routes, backward, _ = level(frozenset(range(count)), children[None], pins)

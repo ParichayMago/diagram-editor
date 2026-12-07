@@ -228,24 +228,31 @@ class MoveCommand(QUndoCommand):
 
 
 class PinCommand(QUndoCommand):
-    """Pin boxes so Layout leaves them where they are, or unpin them."""
+    """Pin boxes and regions so Layout leaves them where they are, or unpin them."""
 
-    def __init__(self, boxes: list[BoxItem], pinned: bool) -> None:
+    def __init__(self, items: list[BoxItem | RegionItem], pinned: bool) -> None:
         verb = "Pin" if pinned else "Unpin"
-        super().__init__(
-            f"{verb} {describe_box(boxes[0])}" if len(boxes) == 1 else f"{verb} {len(boxes)} boxes"
-        )
-        self.boxes = list(boxes)
+        if len(items) == 1:
+            item = items[0]
+            text = f"{verb} {describe_box(item) if isinstance(item, BoxItem) else describe_region(item)}"
+        elif all(isinstance(item, BoxItem) for item in items):
+            text = f"{verb} {len(items)} boxes"
+        elif all(isinstance(item, RegionItem) for item in items):
+            text = f"{verb} {len(items)} regions"
+        else:
+            text = f"{verb} {len(items)} items"
+        super().__init__(text)
+        self.items = list(items)
         self.pinned = pinned
-        self.before = [box.pinned for box in boxes]
+        self.before = [item.pinned for item in items]
 
     def redo(self) -> None:
-        for box in self.boxes:
-            box.pinned = self.pinned
+        for item in self.items:
+            item.pinned = self.pinned
 
     def undo(self) -> None:
-        for box, was in zip(self.boxes, self.before):
-            box.pinned = was
+        for item, was in zip(self.items, self.before):
+            item.pinned = was
 
 
 class LayoutCommand(QUndoCommand):

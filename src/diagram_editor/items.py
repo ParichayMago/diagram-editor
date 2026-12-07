@@ -46,6 +46,9 @@ REGION_FILL = QColor(43, 108, 176, 20)
 REGION_TITLE_FILL = QColor(43, 108, 176, 48)
 REGION_BORDER = QColor("#5b7fa8")
 REGION_TITLE_TEXT = QColor("#2c4a6e")
+# A pinned region: Layout leaves the frame and its boxes where they are.
+PINNED_REGION_FILL = QColor(183, 121, 31, 24)
+PINNED_REGION_TITLE_FILL = QColor(183, 121, 31, 64)
 SELECTION_COLOR = QColor("#2b6cb0")
 ARROW_COLOR = QColor("#4a5568")
 PLACEHOLDER_COLOR = QColor("#a0aec0")
@@ -227,6 +230,14 @@ class ArrowLabel(EditableLabel):
         super().paint(painter, option, widget)
 
 
+def paint_pin(painter: QPainter, head: QPointF) -> None:
+    """A drawing pin: a round head at ``head`` with a needle below it."""
+    painter.setPen(QPen(PINNED_BORDER, 1.5, Qt.SolidLine, Qt.RoundCap))
+    painter.drawLine(head + QPointF(-1.5, 3.0), head + QPointF(-5.5, 8.5))
+    painter.setBrush(QBrush(PINNED_BORDER))
+    painter.drawEllipse(head, PIN_HEAD_RADIUS, PIN_HEAD_RADIUS)
+
+
 class BoxItem(QGraphicsItem):
     """A named box. Its position is the centre of the box."""
 
@@ -332,12 +343,7 @@ class BoxItem(QGraphicsItem):
             painter.drawText(self._rect, Qt.AlignCenter, "Untitled")
 
     def _paint_pin(self, painter: QPainter) -> None:
-        """A drawing pin in the top right corner: a round head with a needle below it."""
-        head = QPointF(self._rect.right() - 12.0, self._rect.top() + 11.0)
-        painter.setPen(QPen(PINNED_BORDER, 1.5, Qt.SolidLine, Qt.RoundCap))
-        painter.drawLine(head + QPointF(-1.5, 3.0), head + QPointF(-5.5, 8.5))
-        painter.setBrush(QBrush(PINNED_BORDER))
-        painter.drawEllipse(head, PIN_HEAD_RADIUS, PIN_HEAD_RADIUS)
+        paint_pin(painter, QPointF(self._rect.right() - 12.0, self._rect.top() + 11.0))
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -386,6 +392,7 @@ class RegionItem(QGraphicsItem):
     def __init__(self, boxes: list[BoxItem], name: str = "") -> None:
         super().__init__()
         self.members: list[BoxItem] = list(boxes)
+        self._pinned = False
         self._rect = QRectF()
         self._drag: tuple[QPointF, dict, dict] | None = None
         self.setFlag(QGraphicsItem.ItemIsSelectable)
@@ -406,6 +413,17 @@ class RegionItem(QGraphicsItem):
     @name.setter
     def name(self, value: str) -> None:
         self.label.setPlainText(value)
+
+    @property
+    def pinned(self) -> bool:
+        """Whether Layout leaves the frame and every box in it where they are."""
+        return self._pinned
+
+    @pinned.setter
+    def pinned(self, value: bool) -> None:
+        if value != self._pinned:
+            self._pinned = value
+            self.update()
 
     def min_width(self) -> float:
         """The least width the frame has, so that its name fits."""
@@ -468,8 +486,9 @@ class RegionItem(QGraphicsItem):
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
         selected = self.isSelected()
+        pinned = self._pinned
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(REGION_FILL))
+        painter.setBrush(QBrush(PINNED_REGION_FILL if pinned else REGION_FILL))
         painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
         bar = QPainterPath()
         bar.addRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
@@ -477,13 +496,20 @@ class RegionItem(QGraphicsItem):
         clip.addRect(
             QRectF(self._rect.left(), self._rect.top(), self._rect.width(), REGION_TITLE_HEIGHT)
         )
-        painter.setBrush(QBrush(REGION_TITLE_FILL))
+        painter.setBrush(QBrush(PINNED_REGION_TITLE_FILL if pinned else REGION_TITLE_FILL))
         painter.drawPath(bar.intersected(clip))
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(
-            QPen(SELECTION_COLOR, 2.5) if selected else QPen(REGION_BORDER, 1.5, Qt.DashLine)
-        )
+        if selected:
+            border = QPen(SELECTION_COLOR, 2.5)
+        elif pinned:
+            border = QPen(PINNED_BORDER, 1.5, Qt.SolidLine)
+        else:
+            border = QPen(REGION_BORDER, 1.5, Qt.DashLine)
+        painter.setPen(border)
         painter.drawRoundedRect(self._rect, REGION_CORNER_RADIUS, REGION_CORNER_RADIUS)
+        if pinned:
+            head = QPointF(self._rect.right() - 16.0, self._rect.top() + REGION_TITLE_HEIGHT / 2 - 2)
+            paint_pin(painter, head)
         if not self.name and not self.label.is_editing():
             painter.setPen(PLACEHOLDER_COLOR)
             title = QRectF(
