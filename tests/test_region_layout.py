@@ -1,7 +1,7 @@
 import random
 
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, QRectF
 
 from diagram_editor.layout import _segment_hits, layered_layout
 
@@ -328,3 +328,83 @@ def test_a_big_diagram_with_many_regions_is_laid_out_in_reasonable_time(scene):
     assert time.time() - started < 20
     assert strays(scene) == []
     assert crossed_frames(scene) == []
+
+
+STOREFRONT = ["Web Storefront", "Order API", "Cart Service", "Inventory Service", "order-events", "Payments"]
+
+
+def storefront(scene, names=STOREFRONT, replies=True):
+    """A region that holds the entry point of the diagram, and two things only
+    its Order API calls: a service that answers back, and a queue."""
+    boxes = {
+        name: scene.add_box(QPointF(i * 20, i * 10), name) for i, name in enumerate(names)
+    }
+    scene.add_arrow(boxes["Web Storefront"], boxes["Order API"], "POST /orders")
+    scene.add_arrow(boxes["Web Storefront"], boxes["Cart Service"])
+    scene.add_arrow(boxes["Cart Service"], boxes["Order API"])
+    scene.add_arrow(boxes["Order API"], boxes["Inventory Service"], "check stock")
+    if replies:
+        scene.add_arrow(boxes["Inventory Service"], boxes["Order API"], "stock level")
+    scene.add_arrow(boxes["Order API"], boxes["order-events"], "order.created")
+    scene.add_arrow(boxes["order-events"], boxes["Payments"])
+    region = scene.add_region(
+        [boxes[n] for n in ("Web Storefront", "Order API", "Cart Service")], "Orders team"
+    )
+    return boxes, region
+
+
+@pytest.mark.parametrize("seed", [None, 0, 1, 2, 3, 4, 5])
+def test_a_box_only_a_regions_box_calls_goes_after_the_frame_whatever_the_creation_order(scene, seed):
+    names = STOREFRONT[:]
+    if seed is not None:
+        random.Random(seed).shuffle(names)
+    boxes, region = storefront(scene, names)
+    scene.auto_layout()
+    frame = region.frame()
+    inventory = boxes["Inventory Service"].scene_rect()
+    assert inventory.left() > frame.right()
+    # Beside the queue the same box calls, in the column after the frame.
+    assert boxes["order-events"].pos().x() == pytest.approx(boxes["Inventory Service"].pos().x())
+    assert boxes["Web Storefront"].pos().x() < boxes["Order API"].pos().x()
+    assert_tidy(scene)
+
+
+def test_the_arrows_to_and_from_that_box_stay_clear_of_the_title_bar(scene):
+    boxes, region = storefront(scene)
+    scene.auto_layout()
+    frame = region.frame()
+    from diagram_editor.items import REGION_TITLE_HEIGHT
+
+    title_bar = QRectF(frame.left(), frame.top(), frame.width(), REGION_TITLE_HEIGHT)
+    for arrow in scene.arrows():
+        route = arrow._route()
+        for a, b in zip(route, route[1:]):
+            assert not (
+                title_bar.intersects(QRectF(a, b).normalized().adjusted(-0.5, -0.5, 0.5, 0.5))
+                and max(a.y(), b.y()) < title_bar.bottom() + 1
+            ), (arrow.source.name, arrow.target.name)
+
+
+def test_the_same_goes_top_to_bottom(scene):
+    boxes, region = storefront(scene)
+    scene.auto_layout("top-to-bottom")
+    assert boxes["Inventory Service"].scene_rect().top() > region.frame().bottom()
+    assert boxes["Inventory Service"].pos().y() == pytest.approx(boxes["order-events"].pos().y())
+
+
+def test_a_region_does_not_change_which_way_a_loop_is_opened(scene):
+    """Without the region, the same arrows are turned."""
+    boxes, region = storefront(scene)
+    scene.remove_from_regions(region.members)
+    scene.auto_layout()
+    flat = {n: b.pos().x() for n, b in boxes.items()}
+    assert flat["Order API"] < flat["Inventory Service"]
+    assert flat["Web Storefront"] < flat["Order API"]
+
+
+def test_turn_hint_decides_which_arrow_of_a_two_way_pair_is_turned():
+    sizes = [(120.0, 50.0)] * 2
+    forward = layered_layout(sizes, [(0, 1), (1, 0)], turn_hint=frozenset({(1, 0)}))
+    assert forward.centers[0][0] < forward.centers[1][0]
+    backward = layered_layout(sizes, [(0, 1), (1, 0)], turn_hint=frozenset({(0, 1)}))
+    assert backward.centers[0][0] > backward.centers[1][0]

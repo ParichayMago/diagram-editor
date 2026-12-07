@@ -106,6 +106,7 @@ def layered_layout(
     direction: str = LEFT_TO_RIGHT,
     pins: dict[int, Pin] | None = None,
     regions: list[RegionSpec] | None = None,
+    turn_hint: frozenset[tuple[int, int]] = frozenset(),
 ) -> LayoutResult:
     """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices.
 
@@ -132,6 +133,10 @@ def layered_layout(
     only where one region lies inside another. That takes regions whose boxes
     are either all in another region or in none of its boxes; of regions that
     cross, the first given is kept and the rest are ignored.
+
+    ``turn_hint`` holds (source, target) pairs of boxes whose arrow is the one to
+    turn round when a loop has to be opened and the layout has no better reason
+    to choose, such as arrows that another layout of the same boxes turned.
     """
     count = len(sizes)
     labels = list(label_sizes or [])
@@ -144,7 +149,8 @@ def layered_layout(
 
     if pins:
         return _layout_around_pins(
-            sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows
+            sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows,
+            turn_hint,
         )
 
     centers: list[tuple[float, float]] = [(0.0, 0.0)] * count
@@ -153,7 +159,7 @@ def layered_layout(
     order = sorted(block_arrows, key=lambda b: block_boxes[b][0])
     backward, top, widest = _stack_blocks(
         order, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
-        centers, layers, routes, 0.0, 0.0,
+        centers, layers, routes, 0.0, 0.0, turn_hint,
     )
     loose = [box for box in range(count) if block_of[box] not in block_arrows]
     _set_aside(sizes, loose, centers, top, widest)
@@ -174,7 +180,7 @@ def _group_blocks(count: int, arrows: list[tuple[int, int]]):
 
 def _stack_blocks(
     order, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
-    centers, layers, routes, top: float, left: float,
+    centers, layers, routes, top: float, left: float, turn_hint=frozenset(),
 ) -> tuple[int, float, float]:
     """Lay out each block of ``order`` and stack them one under the other from
     ``top``, their left edges at ``left``. Fills in ``centers``, ``layers`` and
@@ -192,6 +198,7 @@ def _stack_blocks(
             [labels[n] for n in numbers],
             spread,
             direction,
+            hint=_local_hint(turn_hint, local),
         )
         points = [
             (x - sizes[box][0] / 2, y - sizes[box][1] / 2)
@@ -222,8 +229,18 @@ def _box_rect(size: tuple[float, float], center: tuple[float, float]) -> Rect:
     )
 
 
+def _local_hint(hint, local: dict[int, int]) -> frozenset[tuple[int, int]]:
+    """The pairs of ``hint`` that lie among the boxes numbered by ``local``, renumbered."""
+    return frozenset(
+        (local[source], local[target])
+        for source, target in hint
+        if source in local and target in local
+    )
+
+
 def _layout_around_pins(
-    sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows
+    sizes, arrows, labels, spread, direction, pins, block_of, block_boxes, block_arrows,
+    turn_hint=frozenset(),
 ) -> LayoutResult:
     """Layout with pinned boxes where they are; see ``layered_layout``."""
     count = len(sizes)
@@ -252,6 +269,7 @@ def _layout_around_pins(
             direction,
             {local[box]: pins[box] for box in boxes if box in pins},
             [rect for box, rect in pinned_rects.items() if box not in local] + placed,
+            _local_hint(turn_hint, local),
         )
         dx, dy = result.offset
         for box, (x, y), layer in zip(boxes, result.centers, result.layers):
@@ -282,7 +300,7 @@ def _layout_around_pins(
         top = max(r[3] for r in bounds) + BLOCK_GAP
     stacked, top, widest = _stack_blocks(
         free, block_boxes, block_arrows, sizes, arrows, labels, spread, direction,
-        centers, layers, routes, top, left,
+        centers, layers, routes, top, left, turn_hint,
     )
     loose = [
         box for box in range(count) if block_of[box] not in block_arrows and box not in pins
@@ -604,6 +622,13 @@ def _layout_regions(
     if not kept:
         return None
 
+    # Which way loops of arrows are opened is a matter of the whole flow of the
+    # diagram, which a region hides: all that shows of a box's arrows from outside
+    # its region is that they go to the region. So the choice is made on the boxes
+    # themselves first, and the regions are then asked to follow it.
+    flat_edges, _ = _acyclic_edges(count, arrows)
+    flat_turned = {n for n, (edge, arrow) in enumerate(zip(flat_edges, arrows)) if edge != arrow}
+
     # Each region sits inside the smallest region that holds all its boxes.
     parent: dict[frozenset[int], frozenset[int] | None] = {}
     for members in kept:
@@ -635,6 +660,10 @@ def _layout_regions(
             if source in node_of and target in node_of and node_of[source] != node_of[target]:
                 edge_arrows.setdefault((node_of[source], node_of[target]), []).append(number)
         edges = list(edge_arrows)
+        hint = frozenset(
+            edge for edge in edges
+            if 2 * sum(n in flat_turned for n in edge_arrows[edge]) > len(edge_arrows[edge])
+        )
         edge_labels = [
             (max(labels[n][0] for n in edge_arrows[e]), max(labels[n][1] for n in edge_arrows[e]))
             for e in edges
@@ -652,7 +681,8 @@ def _layout_regions(
                         sum(level_pins[b][1] - clusters[item].boxes[b][1] for b in fixed) / len(fixed),
                     )
         result = layered_layout(
-            node_sizes, edges, edge_labels, spread, direction, node_pins or None
+            node_sizes, edges, edge_labels, spread, direction, node_pins or None,
+            turn_hint=hint,
         )
         boxes: dict[int, tuple[float, float]] = {}
         routes: dict[int, list[tuple[float, float]]] = {}
@@ -796,6 +826,7 @@ def _layout_block(
     direction: str,
     pins: dict[int, Pin] | None = None,
     obstacles: list[Rect] | None = None,
+    hint: frozenset[tuple[int, int]] = frozenset(),
 ) -> LayoutResult:
     """Lay out one group of boxes that are all joined together.
 
@@ -814,6 +845,7 @@ def _layout_block(
             LEFT_TO_RIGHT,
             {box: (y, x) for box, (x, y) in (pins or {}).items()},
             [(t, l, b, r) for l, t, r, b in obstacles or []],
+            hint,
         )
         return LayoutResult(
             [(y, x) for x, y in turned.centers],
@@ -823,7 +855,7 @@ def _layout_block(
             (turned.offset[1], turned.offset[0]),
         )
     count = len(sizes)
-    arrow_edges, backward = _acyclic_edges(count, arrows)
+    arrow_edges, backward = _acyclic_edges(count, arrows, hint)
     layers = _assign_layers(count, list(dict.fromkeys(arrow_edges)))
     columns, chains = _order_columns(count, arrow_edges, layers)
     gaps = _column_gaps(layers, arrow_edges, label_sizes, spread)
@@ -870,7 +902,7 @@ def _column_gaps(
 
 
 def _acyclic_edges(
-    count: int, arrows: list[tuple[int, int]]
+    count: int, arrows: list[tuple[int, int]], hint: frozenset[tuple[int, int]] = frozenset()
 ) -> tuple[list[tuple[int, int]], int]:
     """Each arrow's (left, right) pair with loops broken, plus how many arrows
     had to be turned round.
@@ -901,7 +933,7 @@ def _acyclic_edges(
             predecessors[target].append(source)
         height = _flow_heights(outgoing, predecessors)
         for nodes in loops:
-            order = _order_group(nodes, outgoing, predecessors, group, height)
+            order = _order_group(nodes, outgoing, predecessors, group, height, hint)
             for place, node in enumerate(order):
                 position[node] = place
 
@@ -963,6 +995,8 @@ def _strongly_connected(count: int, outgoing: list[list[int]]) -> list[int]:
 
 FLOW_ROUNDS = 300
 MIN_TURN_COST = 0.1
+# What turning an arrow costs when the caller says it is the one to turn: less than any other.
+HINT_TURN_COST = 0.05
 ENTRY_NUDGE = 0.01
 FLOW_COST_SLOPE = 0.3
 FLOW_REWEIGHT_EVERY = 20
@@ -978,6 +1012,7 @@ def _order_group(
     incoming: list[list[int]],
     group: list[int],
     flow: list[float],
+    hint: frozenset[tuple[int, int]] = frozenset(),
 ) -> list[int]:
     """Order a group of boxes so that few arrows between them run backwards,
     given how far downstream each box of the diagram is."""
@@ -1003,6 +1038,8 @@ def _order_group(
     # the flow of the diagram that get turned, even where turning an ordinary
     # arrow instead would also have broken the loops and been just as few.
     def cost(source: int, target: int) -> float:
+        if (nodes[source], nodes[target]) in hint:
+            return HINT_TURN_COST
         return max(MIN_TURN_COST, 1 + FLOW_COST_SLOPE * (height[target] - height[source]))
 
     out_cost = [[cost(s, t) for t in successors[s]] for s in range(len(nodes))]
