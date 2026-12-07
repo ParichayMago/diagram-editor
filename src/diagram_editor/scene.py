@@ -12,6 +12,7 @@ from diagram_editor.commands import (
     DeleteCommand,
     MoveCommand,
     MoveLabelCommand,
+    ReconnectArrowCommand,
     RenameCommand,
 )
 from diagram_editor.items import (
@@ -38,6 +39,8 @@ class DiagramScene(QGraphicsScene):
     """
 
     mode_changed = Signal(Mode)
+    # A short message for the user, such as why an edit was refused.
+    notice = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -157,6 +160,48 @@ class DiagramScene(QGraphicsScene):
         if text != before:
             self.push(RenameCommand(item, before, text))
 
+    def reconnect_problem(self, arrow: ArrowItem, end: str, box: BoxItem) -> str | None:
+        """Why ``arrow``'s ``end`` ("source" or "target") can't move to ``box``, or None."""
+        source = box if end == "source" else arrow.source
+        target = box if end == "target" else arrow.target
+        if source is target:
+            return "An arrow can't start and end at the same box."
+        if any(
+            other is not arrow and other.source is source and other.target is target
+            for other in source.arrows
+        ):
+            return f"There is already an arrow from {source.name or 'that box'} to {target.name or 'that box'}."
+        return None
+
+    def reconnect_arrow(self, arrow: ArrowItem, end: str, box: BoxItem) -> bool:
+        """Attach one end of an arrow to another box, keeping its label."""
+        current = arrow.source if end == "source" else arrow.target
+        if box is current or self.reconnect_problem(arrow, end, box) is not None:
+            return False
+        self.push(ReconnectArrowCommand(self, arrow, end, current, box))
+        return True
+
+    def reconnect_candidate(self, arrow: ArrowItem, end: str, point: QPointF) -> BoxItem | None:
+        """The box a dragged arrow end would attach to if dropped at ``point``."""
+        box = self.box_at(point)
+        if box is None:
+            return None
+        current = arrow.source if end == "source" else arrow.target
+        if box is not current and self.reconnect_problem(arrow, end, box) is not None:
+            return None
+        return box
+
+    def arrow_end_dropped(self, arrow: ArrowItem, end: str, point: QPointF) -> None:
+        box = self.box_at(point)
+        if box is None:
+            return
+        problem = self.reconnect_problem(arrow, end, box)
+        current = arrow.source if end == "source" else arrow.target
+        if box is not current and problem is not None:
+            self.notice.emit(problem)
+            return
+        self.reconnect_arrow(arrow, end, box)
+
     def move_label(self, arrow: ArrowItem, position: float) -> None:
         """Slide an arrow's label to ``position`` (0 at the start, 1 at the tip)."""
         before = arrow.label_position
@@ -215,6 +260,20 @@ class DiagramScene(QGraphicsScene):
         partner = arrow.reverse()
         if partner is not None:
             partner.update_path()
+
+    def _reattach_arrow(self, arrow: ArrowItem, end: str, box: BoxItem) -> None:
+        old_partner = arrow.reverse()
+        current = arrow.source if end == "source" else arrow.target
+        current.arrows.remove(arrow)
+        if end == "source":
+            arrow.source = box
+        else:
+            arrow.target = box
+        box.arrows.append(arrow)
+        new_partner = arrow.reverse()
+        for item in (arrow, old_partner, new_partner):
+            if item is not None:
+                item.update_path()
 
     def _detach_arrow(self, arrow: ArrowItem) -> None:
         arrow.source.arrows.remove(arrow)
@@ -329,7 +388,10 @@ class DiagramScene(QGraphicsScene):
             self.delete_selected()
             event.accept()
         elif key == Qt.Key_Escape:
-            if self._pending_source is not None:
+            grabber = self.mouseGrabberItem()
+            if isinstance(grabber, ArrowItem) and grabber.is_reconnecting():
+                grabber.cancel_reconnect()
+            elif self._pending_source is not None:
                 self._cancel_pending_connection()
             else:
                 self.set_mode(Mode.SELECT)

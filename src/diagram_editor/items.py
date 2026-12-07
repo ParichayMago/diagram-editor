@@ -39,6 +39,9 @@ ARROW_CLICK_WIDTH = 10.0
 # How far each arrow of a two-way pair sits from the line between the boxes.
 ARROW_PAIR_OFFSET = 12.0
 ARROW_PAIR_LABEL_GAP = 3.0
+# How close to an arrow's end a press must be to drag that end.
+ARROW_END_GRAB_RADIUS = 14.0
+ARROW_END_HANDLE_RADIUS = 4.0
 # Above boxes (z 0) and arrows (z -1).
 ARROW_LABEL_Z = 1.0
 DEFAULT_LABEL_POSITION = 0.5
@@ -219,6 +222,7 @@ class BoxItem(QGraphicsItem):
             | QGraphicsItem.ItemSendsGeometryChanges
         )
         self.arrows: list[ArrowItem] = []
+        self._drop_highlight = False
         self._rect = QRectF(
             -BOX_MIN_WIDTH / 2, -BOX_MIN_HEIGHT / 2, BOX_MIN_WIDTH, BOX_MIN_HEIGHT
         )
@@ -243,6 +247,12 @@ class BoxItem(QGraphicsItem):
 
     def start_editing(self) -> None:
         self.label.start_editing()
+
+    def set_drop_highlight(self, on: bool) -> None:
+        """Mark this box as where a dragged arrow end would attach."""
+        if on != self._drop_highlight:
+            self._drop_highlight = on
+            self.update()
 
     def _relayout(self) -> None:
         text_rect = self.label.boundingRect()
@@ -271,7 +281,9 @@ class BoxItem(QGraphicsItem):
         widget: QWidget | None = None,
     ) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
-        if self.isSelected():
+        if self._drop_highlight:
+            pen = QPen(SELECTION_COLOR, 3, Qt.DashLine)
+        elif self.isSelected():
             pen = QPen(SELECTION_COLOR, 2.5)
         else:
             pen = QPen(BOX_BORDER, 1.5)
@@ -337,7 +349,12 @@ def exit_point(rect: QRectF, origin: QPointF, direction: QPointF) -> QPointF:
 
 
 class ArrowItem(QGraphicsPathItem):
-    """A directed connection from one box to another that follows both boxes."""
+    """A directed connection from one box to another that follows both boxes.
+
+    Either end can be dragged onto another box to reconnect the arrow. While
+    an end is being dragged the arrow is drawn to the pointer, or to the box
+    under it, and the scene decides on release whether the new box is allowed.
+    """
 
     def __init__(
         self,
@@ -352,7 +369,11 @@ class ArrowItem(QGraphicsPathItem):
         # How far along the arrow the label sits, from 0 at the start to 1 at the tip.
         self.label_position = clamp_label_position(label_position)
         self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setAcceptHoverEvents(True)
         self.setZValue(-1)
+        # While an end is dragged: which end, the pointer, and the box it would
+        # attach to if dropped now.
+        self._end_drag: tuple[str, QPointF, BoxItem | None] | None = None
         self.label = ArrowLabel(self)
         self.label.setPlainText(label)
         self._apply_style()
@@ -406,6 +427,15 @@ class ArrowItem(QGraphicsPathItem):
         """
         source_rect = self.source.scene_rect()
         target_rect = self.target.scene_rect()
+        if self._end_drag is not None:
+            end_name, point, candidate = self._end_drag
+            if candidate is not None:
+                if end_name == "source":
+                    source_rect = candidate.scene_rect()
+                else:
+                    target_rect = candidate.scene_rect()
+            else:
+                return self._layout_to_point(end_name, point, source_rect, target_rect)
         if source_rect.intersects(target_rect):
             return None
         line = QLineF(source_rect.center(), target_rect.center())
@@ -415,7 +445,7 @@ class ArrowItem(QGraphicsPathItem):
         unit = QPointF(line.dx() / length, line.dy() / length)
         normal = QPointF(-unit.y(), unit.x())
         offset = 0.0
-        if self.reverse() is not None:
+        if self._end_drag is None and self.reverse() is not None:
             # Keep the shifted line starting inside both boxes.
             limit = min(
                 source_rect.width(), source_rect.height(),
@@ -426,6 +456,109 @@ class ArrowItem(QGraphicsPathItem):
         start = exit_point(source_rect, source_rect.center() + shift, unit)
         end = exit_point(target_rect, target_rect.center() + shift, -unit)
         return start, end, normal, offset
+
+    @staticmethod
+    def _layout_to_point(end_name, point, source_rect, target_rect):
+        """Layout for an end being dragged over empty canvas: drawn to the pointer."""
+        fixed = target_rect if end_name == "source" else source_rect
+        if fixed.contains(point):
+            return None
+        edge = boundary_point(fixed, point)
+        start, end = (point, edge) if end_name == "source" else (edge, point)
+        line = QLineF(start, end)
+        if line.length() == 0:
+            return None
+        normal = QPointF(-line.dy(), line.dx()) / line.length()
+        return start, end, normal, 0.0
+
+    # Reconnecting by dragging an end
+
+    def end_near(self, point: QPointF) -> str | None:
+        """"source" or "target" if ``point`` is close enough to grab that end."""
+        points = self.endpoints()
+        if points is None:
+            return None
+        start, end = points
+        to_start = QLineF(point, start).length()
+        to_end = QLineF(point, end).length()
+        if min(to_start, to_end) > ARROW_END_GRAB_RADIUS:
+            return None
+        return "source" if to_start < to_end else "target"
+
+    def is_reconnecting(self) -> bool:
+        return self._end_drag is not None
+
+    def _drag_end_to(self, end_name: str, point: QPointF) -> None:
+        scene = self.scene()
+        candidate = None
+        if hasattr(scene, "reconnect_candidate"):
+            candidate = scene.reconnect_candidate(self, end_name, point)
+        previous = self._end_drag[2] if self._end_drag else None
+        if previous is not None and previous is not candidate:
+            previous.set_drop_highlight(False)
+        if candidate is not None:
+            candidate.set_drop_highlight(True)
+        self._end_drag = (end_name, QPointF(point), candidate)
+        self.update_path()
+
+    def cancel_reconnect(self) -> None:
+        """Abandon dragging an end, putting the arrow back where it was."""
+        if self._end_drag is None:
+            return
+        self._end_reconnect()
+        if self.scene() is not None and self.scene().mouseGrabberItem() is self:
+            self.ungrabMouse()
+
+    def _end_reconnect(self) -> None:
+        candidate = self._end_drag[2]
+        if candidate is not None:
+            candidate.set_drop_highlight(False)
+        self._end_drag = None
+        self.unsetCursor()
+        self.update_path()
+
+    def mousePressEvent(self, event) -> None:
+        end_name = self.end_near(event.scenePos()) if event.button() == Qt.LeftButton else None
+        if end_name is None:
+            super().mousePressEvent(event)
+            return
+        if not self.isSelected():
+            if self.scene() is not None and not event.modifiers() & Qt.ControlModifier:
+                self.scene().clearSelection()
+            self.setSelected(True)
+        self.setCursor(Qt.ClosedHandCursor)
+        self._drag_end_to(end_name, event.scenePos())
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._end_drag is None:
+            super().mouseMoveEvent(event)
+            return
+        self._drag_end_to(self._end_drag[0], event.scenePos())
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._end_drag is None:
+            super().mouseReleaseEvent(event)
+            return
+        end_name, point, _ = self._end_drag
+        self._end_reconnect()
+        scene = self.scene()
+        if hasattr(scene, "arrow_end_dropped"):
+            scene.arrow_end_dropped(self, end_name, point)
+        event.accept()
+
+    def hoverMoveEvent(self, event) -> None:
+        if self.end_near(event.scenePos()) is not None:
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        if self._end_drag is None:
+            self.unsetCursor()
+        super().hoverLeaveEvent(event)
 
     def endpoints(self) -> tuple[QPointF, QPointF] | None:
         """Start and tip of the arrow in scene coordinates, or None if the boxes overlap."""
@@ -509,8 +642,19 @@ class ArrowItem(QGraphicsPathItem):
             self._apply_style()
         return super().itemChange(change, value)
 
+    def boundingRect(self) -> QRectF:
+        margin = ARROW_END_HANDLE_RADIUS + 1
+        return super().boundingRect().adjusted(-margin, -margin, margin, margin)
+
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(self.pen())
         painter.setBrush(self.brush())
         painter.drawPath(self.path())
+        points = self.endpoints()
+        if self.isSelected() and points is not None:
+            # Handles showing that the ends can be dragged to another box.
+            painter.setPen(QPen(SELECTION_COLOR, 1.5))
+            painter.setBrush(QBrush(BOX_FILL))
+            for point in points:
+                painter.drawEllipse(point, ARROW_END_HANDLE_RADIUS, ARROW_END_HANDLE_RADIUS)

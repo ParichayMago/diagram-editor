@@ -127,6 +127,26 @@ class MoveCommand(QUndoCommand):
             box.setPos(old)
 
 
+class ReconnectArrowCommand(QUndoCommand):
+    """Move one end of an arrow to a different box. Its label stays as it is."""
+
+    def __init__(
+        self, scene: DiagramScene, arrow: ArrowItem, end: str, old: BoxItem, new: BoxItem
+    ) -> None:
+        super().__init__(f"Reconnect arrow to {describe_box(new)}")
+        self.scene = scene
+        self.arrow = arrow
+        self.end = end
+        self.old = old
+        self.new = new
+
+    def redo(self) -> None:
+        self.scene._reattach_arrow(self.arrow, self.end, self.new)
+
+    def undo(self) -> None:
+        self.scene._reattach_arrow(self.arrow, self.end, self.old)
+
+
 class MoveLabelCommand(QUndoCommand):
     def __init__(self, arrow: ArrowItem, before: float, after: float) -> None:
         super().__init__("Move arrow label")

@@ -107,6 +107,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self.scene.mode_changed.connect(self._on_mode_changed)
         self._on_mode_changed(self.scene.mode)
+        self.scene.notice.connect(self._show_notice)
         # Unsaved changes are whatever lies between the saved point in the undo
         # history and now, so undoing back to the saved state clears the mark.
         self.scene.undo_stack.cleanChanged.connect(self._on_clean_changed)
@@ -171,6 +172,9 @@ class MainWindow(QMainWindow):
         self.redo_action.setText(f"&Redo {redo_text}" if redo_text else "&Redo")
         self.undo_action.setEnabled(stack.canUndo())
         self.redo_action.setEnabled(stack.canRedo())
+
+    def _show_notice(self, message: str) -> None:
+        self.statusBar().showMessage(message, STATUS_TIMEOUT_MS)
 
     def _on_clean_changed(self, clean: bool) -> None:
         self.setWindowModified(not clean)
