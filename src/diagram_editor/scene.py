@@ -348,7 +348,8 @@ class DiagramScene(QGraphicsScene):
 
         Pinned boxes, and every box in a pinned region, stay exactly where they
         are and the rest is arranged around them; with any pinned, the diagram is
-        not re-centred.
+        not re-centred. The arrows between the boxes of a pinned region, and their
+        labels, stay as they are too.
 
         The boxes of each region are kept together in its frame, with no other
         box inside it; frames overlap only where one region is inside another.
@@ -381,6 +382,7 @@ class DiagramScene(QGraphicsScene):
             for arrow in arrows
         ]
         pairs = [(index[a.source], index[a.target]) for a in arrows]
+        kept = self.kept_arrows()
         pins = {i: (box.pos().x(), box.pos().y()) for i, box in enumerate(boxes) if self.is_held(box)}
         regions = [
             (
@@ -410,11 +412,12 @@ class DiagramScene(QGraphicsScene):
                 for box, (x, y) in zip(boxes, result.centers):
                     box.setPos(QPointF(x, y) + shift)
                 for arrow, route in zip(arrows, result.routes):
-                    arrow.waypoints = [QPointF(x, y) + shift for x, y in route]
+                    if arrow not in kept:
+                        arrow.waypoints = [QPointF(x, y) + shift for x, y in route]
                     arrow.update_path()
                 new_positions = [box.pos() for box in boxes]
                 new_routes = [list(arrow.waypoints) for arrow in arrows]
-                spots, unresolved = self._choose_label_spots()
+                spots, unresolved = self._choose_label_spots(kept)
                 if not unresolved:
                     break
         finally:
@@ -456,22 +459,36 @@ class DiagramScene(QGraphicsScene):
         elif not (moves or routes or labels):
             self.notice.emit("The diagram is already laid out.")
 
-    def _choose_label_spots(self) -> tuple[dict[ArrowItem, float], int]:
+    def kept_arrows(self) -> set[ArrowItem]:
+        """The arrows Layout leaves as they are: those between two boxes of a pinned region."""
+        pinned = [set(region.members) for region in self._regions if region.pinned]
+        return {
+            arrow for arrow in self._arrows
+            if any(arrow.source in members and arrow.target in members for members in pinned)
+        }
+
+    def _choose_label_spots(
+        self, kept: set[ArrowItem] = frozenset()
+    ) -> tuple[dict[ArrowItem, float], int]:
         """Where each labelled arrow's label goes, given where boxes and arrows are now.
 
         Returns the fraction along its arrow for each, and how many labels have
-        no spot clear of every box and every other label.
+        no spot clear of every box and every other label. The labels of the
+        arrows in ``kept`` stay where they are and count as boxes to keep clear of.
         """
         fractions = sorted(
             (i / LABEL_STEPS for i in range(LABEL_STEPS + 1)),
             key=lambda f: (abs(f - DEFAULT_LABEL_POSITION), f),
         )
-        labelled = [arrow for arrow in self._arrows if arrow.text]
+        labelled = [arrow for arrow in self._arrows if arrow.text and arrow not in kept]
         candidates = [
             [(r.left(), r.top(), r.right(), r.bottom()) for r in arrow.label_rects(fractions)]
             for arrow in labelled
         ]
         rects = [box.scene_rect() for box in self._boxes]
+        for arrow in kept:
+            if arrow.text:
+                rects += arrow.label_rects([arrow.label_position])
         chosen, unresolved = choose_label_spots(
             [(r.left(), r.top(), r.right(), r.bottom()) for r in rects], candidates
         )

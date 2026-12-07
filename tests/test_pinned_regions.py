@@ -319,3 +319,106 @@ def test_deleting_and_undoing_keeps_a_regions_pin(scene):
     scene.delete_selected()
     scene.undo()
     assert region.pinned and region in scene.regions()
+
+
+# Arrows inside a pinned region
+
+def fulfilment_with_pickup(scene):
+    """The order diagram, laid out, with a pickup step the user dragged under Warehouse
+    and an arrow to it whose label they placed by hand."""
+    boxes = laid_out_order(scene)
+    region = region_named(scene, "Fulfilment team")
+    warehouse = boxes["warehouse"]
+    boxes["shipping"].setPos(boxes["shipping"].pos() + QPointF(0, 160))
+    pickup = scene.add_box(warehouse.pos() + QPointF(0, 100), "Book pickup")
+    scene.add_to_region(region, [pickup])
+    arrow = scene.add_arrow(warehouse, pickup, "book pickup")
+    arrow.set_label_position(0.3)
+    scene.add_arrow(boxes["fulfil"], pickup, "request")
+    return boxes, region, pickup, arrow
+
+
+def label_spot(arrow):
+    return arrow.label.sceneBoundingRect()
+
+
+def test_arrows_between_the_boxes_of_a_pinned_region_stay_as_they_were(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    bend = [QPointF(boxes["warehouse"].pos().x() + 70, boxes["warehouse"].pos().y() + 60)]
+    arrow.set_waypoints(bend)
+    scene.set_pinned([region], True)
+    frame = region.frame()
+    before = {
+        a: ([QPointF(p) for p in a.waypoints], a.label_position, label_spot(a))
+        for a in scene.arrows() if a.source in region.members and a.target in region.members
+    }
+    assert len(before) == 4
+    scene.auto_layout()
+    scene.auto_layout("top-to-bottom")
+    assert region.frame() == frame
+    for a, (waypoints, position, spot) in before.items():
+        assert a.waypoints == waypoints
+        assert a.label_position == position
+        assert label_spot(a) == spot
+
+
+def test_the_arrow_the_user_bent_and_labelled_is_left_alone_even_when_layout_would_route_it_elsewhere(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    scene.set_pinned([region], True)
+    straight = list(arrow.waypoints)
+    position = arrow.label_position
+    rect = label_spot(arrow)
+    scene.auto_layout()
+    assert arrow.waypoints == straight == []
+    assert arrow.label_position == position == 0.3
+    assert label_spot(arrow) == rect
+    assert not any(
+        region.frame().intersects(box.scene_rect()) for box in scene.boxes()
+        if box not in region.members
+    )
+
+
+def test_arrows_leaving_a_pinned_region_are_still_laid_out(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    scene.set_pinned([region], True)
+    for key, box in boxes.items():
+        if key not in ("fulfil", "warehouse", "shipping"):
+            box.setPos(box.pos() + QPointF(1500, -900))
+    incoming = next(a for a in scene.arrows() if a.source is boxes["events"])
+    incoming.label_position = 0.9
+    scene.auto_layout()
+    assert incoming.label_position != 0.9 or incoming.waypoints
+    assert_tidy(scene)
+
+
+def test_other_labels_keep_clear_of_a_label_in_a_pinned_region(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    scene.set_pinned([region], True)
+    scene.auto_layout()
+    kept = label_spot(arrow)
+    for other in scene.arrows():
+        if other is not arrow and other.text and other.label.isVisible():
+            assert not label_spot(other).intersects(kept)
+
+
+def test_the_kept_arrows_and_labels_come_back_with_undo_and_redo(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    scene.set_pinned([region], True)
+    scene.auto_layout()
+    scene.undo()
+    assert arrow.waypoints == [] and arrow.label_position == 0.3
+    scene.redo()
+    assert arrow.waypoints == [] and arrow.label_position == 0.3
+
+
+def test_arrows_in_a_region_that_is_not_pinned_are_laid_out_as_before(scene):
+    boxes, region, pickup, arrow = fulfilment_with_pickup(scene)
+    scene.auto_layout()
+    assert_tidy(scene)
+
+
+def test_arrows_between_two_pinned_boxes_outside_a_pinned_region_are_still_routed(scene):
+    boxes = laid_out_order(scene)
+    scene.set_pinned([boxes["orders"], boxes["payments"]], True)
+    scene.auto_layout()
+    assert_tidy(scene)
