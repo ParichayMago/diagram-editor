@@ -834,3 +834,30 @@ def test_a_loop_nothing_points_into_still_gets_an_order():
     result = layered_layout([SIZE] * 3, [(0, 1), (1, 2), (2, 0)])
     assert result.backward_arrows == 1
     assert sorted(result.layers) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "direction, back",
+    [("left-to-right", "to the left"), (TOP_TO_BOTTOM, "up")],
+)
+def test_one_arrow_closing_a_loop_is_reported_in_the_singular(scene, direction, back):
+    a = scene.add_box(QPointF(0, 0), "a")
+    b = scene.add_box(QPointF(5, 5), "b")
+    c = scene.add_box(QPointF(9, 1), "c")
+    for source, target in ((a, b), (b, c), (c, a)):
+        scene.add_arrow(source, target)
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout(direction)
+    assert notices == [f"1 arrow closes a loop, so it points back {back}."]
+
+
+def test_several_arrows_closing_loops_are_reported_in_the_plural(scene):
+    boxes = [scene.add_box(QPointF(i, i), f"b{i}") for i in range(6)]
+    for i in (0, 3):
+        for source, target in ((i, i + 1), (i + 1, i + 2), (i + 2, i)):
+            scene.add_arrow(boxes[source], boxes[target])
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    assert notices == ["2 arrows close loops, so they point back to the left."]

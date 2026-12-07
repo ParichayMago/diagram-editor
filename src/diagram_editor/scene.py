@@ -445,10 +445,13 @@ class DiagramScene(QGraphicsScene):
 
         notes = []
         if result.backward_arrows:
-            notes.append(
-                f"{result.backward_arrows} arrow{'s' if result.backward_arrows > 1 else ''} "
-                f"close loops, so they point back {'up' if direction == TOP_TO_BOTTOM else 'to the left'}."
-            )
+            back = "up" if direction == TOP_TO_BOTTOM else "to the left"
+            if result.backward_arrows == 1:
+                notes.append(f"1 arrow closes a loop, so it points back {back}.")
+            else:
+                notes.append(
+                    f"{result.backward_arrows} arrows close loops, so they point back {back}."
+                )
         if unresolved:
             notes.append(
                 f"{unresolved} label{'s' if unresolved > 1 else ''} couldn't be kept clear "
