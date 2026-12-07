@@ -14,7 +14,8 @@ A diagram is stored as UTF-8 JSON::
 Box positions are the box centres. ``label_position`` is how far along its
 arrow a label sits, from 0 at the start to 1 at the tip; it is left out when
 the label is in the middle (0.5), so older files and diffs stay unchanged.
-``route`` lists the points an arrow bends through, as set by Layout; it is left
+``layout_direction`` ("top-to-bottom") says which way Layout runs; it is left
+out for the default, left to right. ``route`` lists the points an arrow bends through, as set by Layout; it is left
 out for straight arrows. Box ids are kept across saves, and items
 are written in the order they were created, so re-saving a diagram after a
 small edit gives a small diff.
@@ -30,6 +31,7 @@ from typing import Any
 from PySide6.QtCore import QPointF
 
 from diagram_editor.items import DEFAULT_LABEL_POSITION
+from diagram_editor.layout import DIRECTIONS, LEFT_TO_RIGHT
 from diagram_editor.scene import DiagramScene
 
 FORMAT_NAME = "diagram-editor"
@@ -42,7 +44,7 @@ class DiagramFileError(Exception):
 
 
 def to_dict(scene: DiagramScene) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "format": FORMAT_NAME,
         "version": FORMAT_VERSION,
         "boxes": [
@@ -56,6 +58,9 @@ def to_dict(scene: DiagramScene) -> dict[str, Any]:
         ],
         "arrows": [_arrow_dict(arrow) for arrow in scene.arrows()],
     }
+    if scene.layout_direction != LEFT_TO_RIGHT:
+        data["layout_direction"] = scene.layout_direction
+    return data
 
 
 def _arrow_dict(arrow) -> dict[str, Any]:
@@ -84,10 +89,16 @@ def to_json(data: dict[str, Any]) -> str:
             return "[]"
         return "[\n" + ",\n".join(f"    {dump(entry)}" for entry in entries) + "\n  ]"
 
+    direction = (
+        f'  "layout_direction": {dump(data["layout_direction"])},\n'
+        if "layout_direction" in data
+        else ""
+    )
     return (
         "{\n"
         f'  "format": {dump(data["format"])},\n'
         f'  "version": {dump(data["version"])},\n'
+        f"{direction}"
         f'  "boxes": {items("boxes")},\n'
         f'  "arrows": {items("arrows")}\n'
         "}\n"
@@ -113,6 +124,10 @@ def validate(data: Any) -> None:
         version <= FORMAT_VERSION,
         f"The file uses format version {version}, which is newer than this "
         f"program supports ({FORMAT_VERSION}).",
+    )
+    _require(
+        data.get("layout_direction", LEFT_TO_RIGHT) in DIRECTIONS,
+        f'"layout_direction" must be one of {", ".join(DIRECTIONS)}.',
     )
     boxes = data.get("boxes", [])
     arrows = data.get("arrows", [])
@@ -167,6 +182,7 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
     """Replace the scene's contents with ``data``. The scene is untouched if it is invalid."""
     validate(data)
     scene.clear_diagram()
+    scene._set_layout_direction(data.get("layout_direction", LEFT_TO_RIGHT))
     by_id = {}
     for box in data.get("boxes", []):
         by_id[box["id"]] = scene.add_box(

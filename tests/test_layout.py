@@ -494,3 +494,175 @@ def test_labels_that_would_touch_are_kept_apart():
     chosen, unresolved = choose_label_spots([], [free_a, free_b])
     # b has only one place, so a, which has room to give way, takes its second.
     assert chosen == [1, 0] and unresolved == 0
+
+
+# Top to bottom
+
+from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM  # noqa: E402
+
+DIRECTIONS = [LEFT_TO_RIGHT, TOP_TO_BOTTOM]
+
+
+def before(arrow, direction):
+    """Whether an arrow's source lies wholly before its target in the layout direction."""
+    a, b = arrow.source.scene_rect(), arrow.target.scene_rect()
+    return a.right() < b.left() if direction == LEFT_TO_RIGHT else a.bottom() < b.top()
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+@pytest.mark.parametrize("seed", range(3))
+def test_either_direction_gives_ordered_clear_layouts(scene, direction, seed):
+    random_diagram(scene, 40, 61, seed)
+    scene.auto_layout(direction)
+    assert all(before(arrow, direction) for arrow in scene.arrows())
+    assert_no_overlap(scene)
+    assert_no_arrow_crosses_a_box(scene)
+    assert label_collisions(scene) == ([], [])
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_top_to_bottom_with_loops_keeps_everything_clear(scene, seed):
+    random_diagram(scene, 40, 61, seed, loops=True)
+    scene.auto_layout(TOP_TO_BOTTOM)
+    assert_no_overlap(scene)
+    assert_no_arrow_crosses_a_box(scene)
+    assert label_collisions(scene) == ([], [])
+
+
+def test_top_to_bottom_puts_each_tier_in_a_row(scene):
+    tiers, arrows, callbacks = platform(2)
+    boxes = [scene.add_box(QPointF(i, i), f"box-{i}") for i in range(200)]
+    for source, target in arrows:
+        scene.add_arrow(boxes[source], boxes[target], "callback" if (source, target) in callbacks else "")
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout(TOP_TO_BOTTOM)
+    assert len({round(box.pos().y()) for box in boxes}) == 7
+    assert notices[0] == "6 arrows close loops, so they point back up."
+    for arrow in scene.arrows():
+        points = drawn_points(arrow)
+        assert (points[-1].y() < points[0].y()) == (arrow.text == "callback")
+
+
+def test_top_to_bottom_makes_a_wide_diagram_narrow(scene):
+    """Twenty columns of eight boxes: far too wide left to right, much narrower top to bottom."""
+    layers = [[scene.add_box(QPointF(0, 0), f"s{i}-{j}") for j in range(8)] for i in range(20)]
+    for upper, lower in zip(layers, layers[1:]):
+        for j, box in enumerate(lower):
+            scene.add_arrow(upper[j], box, "reserve stock")
+            scene.add_arrow(upper[(j + 1) % 8], box, "order.created")
+    scene.auto_layout(LEFT_TO_RIGHT)
+    wide = scene.itemsBoundingRect()
+    scene.auto_layout(TOP_TO_BOTTOM)
+    narrow = scene.itemsBoundingRect()
+    assert narrow.width() < wide.width() / 3
+    # The long side shrinks too: rows need room for a label's height, columns for its width.
+    assert narrow.height() < wide.width() / 2
+
+
+def test_row_gaps_fit_the_label_between_them(scene):
+    a = scene.add_box(QPointF(0, 0), "A")
+    b = scene.add_box(QPointF(0, 10), "B")
+    arrow = scene.add_arrow(a, b, "a rather long label for the arrow, much wider than the box")
+    scene.auto_layout(TOP_TO_BOTTOM)
+    gap = b.scene_rect().top() - a.scene_rect().bottom()
+    assert gap >= arrow.label.boundingRect().height()
+    assert label_collisions(scene) == ([], [])
+
+
+def test_layout_remembers_its_direction(scene):
+    tangle(scene, "ABC", [("A", "B"), ("B", "C")])
+    assert scene.layout_direction == LEFT_TO_RIGHT
+    scene.auto_layout(TOP_TO_BOTTOM)
+    assert scene.layout_direction == TOP_TO_BOTTOM
+    # With no direction given, Layout runs the same way again.
+    for box in scene.boxes():
+        box.setPos(QPointF(box.pos().y(), box.pos().x()))
+    scene.auto_layout()
+    assert all(before(a, TOP_TO_BOTTOM) for a in scene.arrows())
+    assert scene.layout_direction == TOP_TO_BOTTOM
+
+
+def test_changing_direction_is_one_undo_step(scene):
+    tangle(scene, "ABC", [("A", "B"), ("B", "C")])
+    scene.auto_layout(LEFT_TO_RIGHT)
+    before_state = document.to_dict(scene)
+    count = scene.undo_stack.count()
+    scene.auto_layout(TOP_TO_BOTTOM)
+    assert scene.undo_stack.count() == count + 1
+    assert scene.layout_direction == TOP_TO_BOTTOM
+    scene.undo()
+    assert scene.layout_direction == LEFT_TO_RIGHT
+    assert document.to_dict(scene) == before_state
+    scene.redo()
+    assert scene.layout_direction == TOP_TO_BOTTOM
+
+
+def test_direction_of_an_empty_diagram_can_be_chosen_and_undone(scene):
+    scene.auto_layout(TOP_TO_BOTTOM)
+    assert scene.layout_direction == TOP_TO_BOTTOM
+    assert scene.undo_stack.undoText() == "Layout direction"
+    scene.undo()
+    assert scene.layout_direction == LEFT_TO_RIGHT
+
+
+def test_laying_out_again_in_the_same_direction_changes_nothing(scene):
+    random_diagram(scene, 25, 40, 4)
+    scene.auto_layout(TOP_TO_BOTTOM)
+    count = scene.undo_stack.count()
+    scene.auto_layout(TOP_TO_BOTTOM)
+    scene.auto_layout()
+    assert scene.undo_stack.count() == count
+
+
+def test_direction_is_saved_in_the_file_and_used_after_opening(scene, tmp_path):
+    random_diagram(scene, 12, 18, 2)
+    scene.auto_layout(TOP_TO_BOTTOM)
+    path = tmp_path / "d.json"
+    document.save_file(scene, path)
+    assert '"layout_direction": "top-to-bottom"' in path.read_text()
+    scene.clear_diagram()
+    assert scene.layout_direction == LEFT_TO_RIGHT
+    document.load_file(scene, path)
+    assert scene.layout_direction == TOP_TO_BOTTOM
+    scene.auto_layout()
+    assert all(before(a, TOP_TO_BOTTOM) for a in scene.arrows())
+
+
+def test_left_to_right_is_not_written_to_the_file(scene, tmp_path):
+    random_diagram(scene, 6, 8, 1)
+    scene.auto_layout(TOP_TO_BOTTOM)
+    scene.auto_layout(LEFT_TO_RIGHT)
+    path = tmp_path / "d.json"
+    document.save_file(scene, path)
+    assert "layout_direction" not in path.read_text()
+
+
+def test_unknown_direction_in_a_file_is_rejected():
+    data = {"format": "diagram-editor", "version": 1, "layout_direction": "sideways"}
+    with pytest.raises(document.DiagramFileError, match="layout_direction"):
+        document.validate(data)
+
+
+def test_direction_menu_runs_layout_and_shows_the_current_direction(window, scene):
+    tangle(scene, "ABC", [("A", "B"), ("B", "C")])
+    actions = window.layout_direction_actions
+    assert actions[LEFT_TO_RIGHT].isChecked()
+    actions[TOP_TO_BOTTOM].trigger()
+    assert all(before(a, TOP_TO_BOTTOM) for a in scene.arrows())
+    assert actions[TOP_TO_BOTTOM].isChecked() and not actions[LEFT_TO_RIGHT].isChecked()
+    scene.undo()
+    assert actions[LEFT_TO_RIGHT].isChecked()
+    window.layout_action.trigger()
+    assert all(before(a, LEFT_TO_RIGHT) for a in scene.arrows())
+
+
+def test_choosing_a_direction_marks_the_file_changed_and_saving_keeps_it(window, scene, tmp_path):
+    tangle(scene, "AB", [("A", "B")])
+    window.layout_direction_actions[TOP_TO_BOTTOM].trigger()
+    assert window.isWindowModified()
+    path = tmp_path / "d.json"
+    assert window._write(path)
+    reopened = window.load(path)
+    assert reopened and window.scene.layout_direction == TOP_TO_BOTTOM
+    assert window.layout_direction_actions[TOP_TO_BOTTOM].isChecked()

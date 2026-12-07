@@ -23,7 +23,7 @@ from diagram_editor.items import (
     BoxItem,
     EditableLabel,
 )
-from diagram_editor.layout import choose_label_spots, layered_layout
+from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM, choose_label_spots, layered_layout
 
 SCENE_EXTENT = 20000.0
 # How far along an arrow, in steps, a label may be tried, and how much
@@ -51,6 +51,8 @@ class DiagramScene(QGraphicsScene):
     mode_changed = Signal(Mode)
     # A short message for the user, such as why an edit was refused.
     notice = Signal(str)
+    # The direction Layout runs in changed, by an edit, undo or opening a file.
+    layout_direction_changed = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -69,6 +71,7 @@ class DiagramScene(QGraphicsScene):
         self._known_box_ids: set[str] = set()
         self._next_box_number = 1
         self._press_positions: dict[BoxItem, QPointF] | None = None
+        self._layout_direction = LEFT_TO_RIGHT
 
     @property
     def mode(self) -> Mode:
@@ -164,8 +167,22 @@ class DiagramScene(QGraphicsScene):
         if moves:
             self.push(MoveCommand(moves))
 
-    def auto_layout(self) -> None:
-        """Arrange every box in columns left to right, following the arrows.
+    @property
+    def layout_direction(self) -> str:
+        """Which way Layout runs; saved with the diagram."""
+        return self._layout_direction
+
+    def _set_layout_direction(self, direction: str) -> None:
+        if direction != self._layout_direction:
+            self._layout_direction = direction
+            self.layout_direction_changed.emit(direction)
+
+    def auto_layout(self, direction: str | None = None) -> None:
+        """Arrange every box in columns following the arrows, left to right or
+        (``direction`` "top-to-bottom") in rows from top to bottom.
+
+        ``direction`` defaults to the one the diagram last used, and becomes the
+        diagram's direction from now on.
 
         Arrows that would run over other boxes are routed through the gaps
         between them, and every label is moved to a place along its arrow where
@@ -173,7 +190,11 @@ class DiagramScene(QGraphicsScene):
         keeps its centre, so it stays in view.
         """
         boxes = self._boxes
+        direction = direction or self._layout_direction
+        direction_change = (self._layout_direction, direction)
         if not boxes:
+            if direction_change[0] != direction_change[1]:
+                self.push(LayoutCommand({}, {}, {}, self, direction_change))
             return
         index = {box: i for i, box in enumerate(boxes)}
         arrows = self._arrows
@@ -195,7 +216,7 @@ class DiagramScene(QGraphicsScene):
             for spread in LABEL_SPREADS:
                 result = layered_layout(
                     [(box.rect().width(), box.rect().height()) for box in boxes],
-                    pairs, label_sizes, spread,
+                    pairs, label_sizes, spread, direction,
                 )
                 new_bounds = QRectF()
                 for box, (x, y) in zip(boxes, result.centers):
@@ -234,14 +255,14 @@ class DiagramScene(QGraphicsScene):
             for arrow, position in spots.items()
             if abs(arrow.label_position - position) > 1e-4
         }
-        if moves or routes or labels:
-            self.push(LayoutCommand(moves, routes, labels))
+        if moves or routes or labels or direction_change[0] != direction_change[1]:
+            self.push(LayoutCommand(moves, routes, labels, self, direction_change))
 
         notes = []
         if result.backward_arrows:
             notes.append(
                 f"{result.backward_arrows} arrow{'s' if result.backward_arrows > 1 else ''} "
-                "close loops, so they point back to the left."
+                f"close loops, so they point back {'up' if direction == TOP_TO_BOTTOM else 'to the left'}."
             )
         if unresolved:
             notes.append(
@@ -353,6 +374,7 @@ class DiagramScene(QGraphicsScene):
         self.undo_stack.clear()
         self._known_box_ids.clear()
         self._next_box_number = 1
+        self._set_layout_direction(LEFT_TO_RIGHT)
 
     # Primitive changes, used by the commands.
 

@@ -1,5 +1,8 @@
 """Automatic layered layout: boxes in columns, left to right, following the arrows.
 
+Top to bottom is the same layout turned on its side: boxes in rows instead of
+columns, with every arrow pointing to a box in a lower row.
+
 This module knows nothing about Qt. It takes box sizes and arrows as plain
 numbers and indices and returns where each box's centre should go.
 
@@ -30,6 +33,10 @@ finds a place along each arrow where its label covers no box and no other label.
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+LEFT_TO_RIGHT = "left-to-right"
+TOP_TO_BOTTOM = "top-to-bottom"
+DIRECTIONS = (LEFT_TO_RIGHT, TOP_TO_BOTTOM)
 
 LAYER_GAP = 120.0
 # Space kept on each side of a label that sits between two columns.
@@ -62,12 +69,27 @@ def layered_layout(
     arrows: list[tuple[int, int]],
     label_sizes: list[tuple[float, float]] | None = None,
     spread: float = 1.0,
+    direction: str = LEFT_TO_RIGHT,
 ) -> LayoutResult:
     """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices.
 
     ``label_sizes`` gives each arrow's label size, (0, 0) for none; the gaps
-    between columns are widened to fit them. ``spread`` scales every gap between columns.
+    between columns (rows, top to bottom) are widened to fit them. ``spread``
+    scales every gap between columns. ``direction`` is LEFT_TO_RIGHT or TOP_TO_BOTTOM.
     """
+    if direction == TOP_TO_BOTTOM:
+        turned = layered_layout(
+            [(height, width) for width, height in sizes],
+            arrows,
+            [(height, width) for width, height in label_sizes or []],
+            spread,
+        )
+        return LayoutResult(
+            [(y, x) for x, y in turned.centers],
+            turned.backward_arrows,
+            turned.layers,
+            [[(y, x) for x, y in route] for route in turned.routes],
+        )
     count = len(sizes)
     if count == 0:
         return LayoutResult([], 0, [], [])

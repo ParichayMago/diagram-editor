@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from diagram_editor import document
+from diagram_editor.layout import LEFT_TO_RIGHT, TOP_TO_BOTTOM
 from diagram_editor.scene import DiagramScene, Mode
 
 MIN_ZOOM = 0.1
@@ -161,9 +162,24 @@ class MainWindow(QMainWindow):
         self.layout_action = QAction("&Layout", self)
         self.layout_action.setShortcut(QKeySequence("Ctrl+L"))
         self.layout_action.setToolTip(
-            "Arrange all boxes in columns, left to right, following the arrows (Ctrl+L)"
+            "Arrange all boxes following the arrows, in the diagram's layout direction (Ctrl+L)"
         )
-        self.layout_action.triggered.connect(self.layout_diagram)
+        self.layout_action.triggered.connect(lambda: self.layout_diagram())
+
+        # Choosing a direction lays the diagram out that way at once, and the
+        # diagram remembers it, so Layout from then on runs the same way.
+        direction_group = QActionGroup(self)
+        self.layout_direction_actions = {}
+        for direction, text in (
+            (LEFT_TO_RIGHT, "&Left to Right"),
+            (TOP_TO_BOTTOM, "&Top to Bottom"),
+        ):
+            action = QAction(text, self, checkable=True)
+            action.triggered.connect(lambda _checked=False, d=direction: self.layout_diagram(d))
+            direction_group.addAction(action)
+            self.layout_direction_actions[direction] = action
+        self.scene.layout_direction_changed.connect(self._show_layout_direction)
+        self._show_layout_direction(self.scene.layout_direction)
 
         self.delete_menu_action = QAction("&Delete", self)
         self.delete_menu_action.triggered.connect(self.scene.delete_selected)
@@ -173,9 +189,15 @@ class MainWindow(QMainWindow):
         menu.addAction(self.delete_menu_action)
         menu.addSeparator()
         menu.addAction(self.layout_action)
+        direction_menu = menu.addMenu("Layout &Direction")
+        for action in self.layout_direction_actions.values():
+            direction_menu.addAction(action)
 
-    def layout_diagram(self) -> None:
-        self.scene.auto_layout()
+    def _show_layout_direction(self, direction: str) -> None:
+        self.layout_direction_actions[direction].setChecked(True)
+
+    def layout_diagram(self, direction: str | None = None) -> None:
+        self.scene.auto_layout(direction)
         self.view.show_all()
 
     def _refresh_undo_actions(self, *_args) -> None:

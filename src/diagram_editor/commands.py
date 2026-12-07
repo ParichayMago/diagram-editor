@@ -135,11 +135,16 @@ class LayoutCommand(QUndoCommand):
         moves: dict[BoxItem, tuple[QPointF, QPointF]],
         routes: dict[ArrowItem, tuple[list[QPointF], list[QPointF]]],
         labels: dict[ArrowItem, tuple[float, float]],
+        scene: DiagramScene,
+        direction: tuple[str, str],
     ) -> None:
         """``moves`` maps each box to its (old, new) position, ``routes`` each
-        arrow to its (old, new) waypoints and ``labels`` each arrow to its
-        (old, new) label position."""
-        super().__init__("Layout")
+        arrow to its (old, new) waypoints, ``labels`` each arrow to its
+        (old, new) label position and ``direction`` is the scene's (old, new)
+        layout direction."""
+        super().__init__("Layout" if moves or routes or labels else "Layout direction")
+        self.scene = scene
+        self.direction = direction
         self.moves = {box: (QPointF(old), QPointF(new)) for box, (old, new) in moves.items()}
         self.routes = {
             arrow: ([QPointF(p) for p in old], [QPointF(p) for p in new])
@@ -154,6 +159,7 @@ class LayoutCommand(QUndoCommand):
         self._apply(0)
 
     def _apply(self, which: int) -> None:
+        self.scene._set_layout_direction(self.direction[which])
         for box, positions in self.moves.items():
             box.setPos(positions[which])
         for arrow, points in self.routes.items():
