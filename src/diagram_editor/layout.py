@@ -1,5 +1,9 @@
 """Automatic layered layout: boxes in columns, left to right, following the arrows.
 
+Boxes that arrows join, directly or through other boxes, are laid out together
+as one block. Separate blocks are stacked one under the other, and boxes with
+no arrows go in rows of their own below.
+
 Top to bottom is the same layout turned on its side: boxes in rows instead of
 columns, with every arrow pointing to a box in a lower row.
 
@@ -39,6 +43,10 @@ TOP_TO_BOTTOM = "top-to-bottom"
 DIRECTIONS = (LEFT_TO_RIGHT, TOP_TO_BOTTOM)
 
 LAYER_GAP = 120.0
+# Space between one block of connected boxes and the next below it.
+BLOCK_GAP = 100.0
+# Boxes without arrows share a row up to this wide, or as wide as the widest block if that is wider.
+LOOSE_ROW_WIDTH = 1200.0
 # Space kept on each side of a label that sits between two columns.
 LABEL_MARGIN = 12.0
 # Space kept between a label and the boxes and labels near it.
@@ -73,16 +81,133 @@ def layered_layout(
 ) -> LayoutResult:
     """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices.
 
+    Each group of boxes joined by arrows, directly or through others, is laid
+    out as a block of its own. The blocks are stacked one under the other, in
+    the order of their first boxes, and boxes with no arrows at all are set
+    aside in rows below them.
+
     ``label_sizes`` gives each arrow's label size, (0, 0) for none; the gaps
     between columns (rows, top to bottom) are widened to fit them. ``spread``
     scales every gap between columns. ``direction`` is LEFT_TO_RIGHT or TOP_TO_BOTTOM.
     """
+    count = len(sizes)
+    labels = list(label_sizes or [])
+    labels += [(0.0, 0.0)] * (len(arrows) - len(labels))
+
+    block_of = _connected_blocks(count, arrows)
+    block_boxes: dict[int, list[int]] = {}
+    for box in range(count):
+        block_boxes.setdefault(block_of[box], []).append(box)
+    block_arrows: dict[int, list[int]] = {}
+    for number, (source, _) in enumerate(arrows):
+        block_arrows.setdefault(block_of[source], []).append(number)
+
+    centers: list[tuple[float, float]] = [(0.0, 0.0)] * count
+    layers = [0] * count
+    routes: list[list[tuple[float, float]]] = [[] for _ in arrows]
+    backward = 0
+    top = 0.0
+    widest = 0.0
+    for block in sorted(block_arrows, key=lambda b: block_boxes[b][0]):
+        boxes = block_boxes[block]
+        local = {box: i for i, box in enumerate(boxes)}
+        numbers = block_arrows[block]
+        result = _layout_block(
+            [sizes[box] for box in boxes],
+            [(local[arrows[n][0]], local[arrows[n][1]]) for n in numbers],
+            [labels[n] for n in numbers],
+            spread,
+            direction,
+        )
+        points = [
+            (x - sizes[box][0] / 2, y - sizes[box][1] / 2)
+            for box, (x, y) in zip(boxes, result.centers)
+        ] + [
+            (x + sizes[box][0] / 2, y + sizes[box][1] / 2)
+            for box, (x, y) in zip(boxes, result.centers)
+        ]
+        points += [point for n, route in zip(numbers, result.routes) for point in route]
+        left = min(x for x, _ in points)
+        right = max(x for x, _ in points)
+        shift = (-left, top - min(y for _, y in points))
+        for box, (x, y), layer in zip(boxes, result.centers, result.layers):
+            centers[box] = (x + shift[0], y + shift[1])
+            layers[box] = layer
+        for n, route in zip(numbers, result.routes):
+            routes[n] = [(x + shift[0], y + shift[1]) for x, y in route]
+        backward += result.backward_arrows
+        top += max(y for _, y in points) - min(y for _, y in points) + BLOCK_GAP
+        widest = max(widest, right - left)
+
+    loose = [box for box in range(count) if block_of[box] not in block_arrows]
+    _set_aside(sizes, loose, centers, top, widest)
+    return LayoutResult(centers, backward, layers, routes)
+
+
+def _connected_blocks(count: int, arrows: list[tuple[int, int]]) -> list[int]:
+    """Number each box by the group of boxes it is joined to by arrows, in either direction."""
+    parent = list(range(count))
+
+    def find(box: int) -> int:
+        while parent[box] != box:
+            parent[box] = parent[parent[box]]
+            box = parent[box]
+        return box
+
+    for source, target in arrows:
+        parent[find(source)] = find(target)
+    return [find(box) for box in range(count)]
+
+
+def _set_aside(
+    sizes: list[tuple[float, float]],
+    loose: list[int],
+    centers: list[tuple[float, float]],
+    top: float,
+    widest: float,
+) -> None:
+    """Lay boxes that have no arrows in rows from ``top`` down, in the order given,
+    starting a new row where the next box would pass the widest block or LOOSE_ROW_WIDTH."""
+    if not loose:
+        return
+    limit = max(widest, LOOSE_ROW_WIDTH)
+    left = 0.0
+    row: list[int] = []
+
+    def finish_row() -> None:
+        nonlocal top, left
+        height = max(sizes[box][1] for box in row)
+        x = 0.0
+        for box in row:
+            centers[box] = (x + sizes[box][0] / 2, top + height / 2)
+            x += sizes[box][0] + NODE_GAP
+        top += height + NODE_GAP
+        left = 0.0
+        row.clear()
+
+    for box in loose:
+        if row and left + sizes[box][0] > limit:
+            finish_row()
+        row.append(box)
+        left += sizes[box][0] + NODE_GAP
+    finish_row()
+
+
+def _layout_block(
+    sizes: list[tuple[float, float]],
+    arrows: list[tuple[int, int]],
+    label_sizes: list[tuple[float, float]],
+    spread: float,
+    direction: str,
+) -> LayoutResult:
+    """Lay out one group of boxes that are all joined together."""
     if direction == TOP_TO_BOTTOM:
-        turned = layered_layout(
+        turned = _layout_block(
             [(height, width) for width, height in sizes],
             arrows,
-            [(height, width) for width, height in label_sizes or []],
+            [(height, width) for width, height in label_sizes],
             spread,
+            LEFT_TO_RIGHT,
         )
         return LayoutResult(
             [(y, x) for x, y in turned.centers],
@@ -91,13 +216,10 @@ def layered_layout(
             [[(y, x) for x, y in route] for route in turned.routes],
         )
     count = len(sizes)
-    if count == 0:
-        return LayoutResult([], 0, [], [])
-
     arrow_edges, backward = _acyclic_edges(count, arrows)
     layers = _assign_layers(count, list(dict.fromkeys(arrow_edges)))
     columns, chains = _order_columns(count, arrow_edges, layers)
-    gaps = _column_gaps(layers, arrow_edges, label_sizes or [], spread)
+    gaps = _column_gaps(layers, arrow_edges, label_sizes, spread)
     centers, lanes, extents = _place(sizes, columns, gaps)
     routes = _route(sizes, arrows, arrow_edges, layers, columns, chains, centers, lanes, extents)
     return LayoutResult(centers, backward, layers, routes)

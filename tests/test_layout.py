@@ -3,7 +3,7 @@ import random
 import pytest
 from PySide6.QtCore import QPointF, QRectF
 
-from diagram_editor import document
+from diagram_editor import document, layout
 from diagram_editor.layout import _segment_hits as segment_hits
 from diagram_editor.layout import choose_label_spots, layered_layout
 
@@ -666,3 +666,128 @@ def test_choosing_a_direction_marks_the_file_changed_and_saving_keeps_it(window,
     reopened = window.load(path)
     assert reopened and window.scene.layout_direction == TOP_TO_BOTTOM
     assert window.layout_direction_actions[TOP_TO_BOTTOM].isChecked()
+
+
+# Separate systems and loose boxes
+
+SYSTEMS = {
+    "shop": [("Web Storefront", "Order API"), ("Order API", "Payments"), ("Order API", "Inventory")],
+    "support": [("Help Widget", "Ticket API"), ("Ticket API", "Agent Desk")],
+    "reports": [("Nightly Job", "Warehouse"), ("Warehouse", "Dashboard"), ("Warehouse", "Exports")],
+}
+LOOSE = ["Planned Search", "Planned Chat", "Vendor ACME", "Planned Billing"]
+
+
+def three_systems(scene, labels=True):
+    rng = random.Random(7)
+    names = [n for pairs in SYSTEMS.values() for pair in pairs for n in pair]
+    names = list(dict.fromkeys(names)) + LOOSE
+    boxes = {n: scene.add_box(QPointF(rng.uniform(-80, 80), rng.uniform(-80, 80)), n) for n in names}
+    for pairs in SYSTEMS.values():
+        for source, target in pairs:
+            scene.add_arrow(boxes[source], boxes[target], "calls" if labels else "")
+    return boxes
+
+
+def band(boxes, names):
+    """Top and bottom of the area the named boxes cover."""
+    rects = [boxes[n].scene_rect() for n in names]
+    return min(r.top() for r in rects), max(r.bottom() for r in rects)
+
+
+def members(system):
+    return list(dict.fromkeys(n for pair in SYSTEMS[system] for n in pair))
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_each_system_is_a_block_of_its_own_one_under_the_other(scene, direction):
+    boxes = three_systems(scene)
+    scene.auto_layout(direction)
+    bands = [band(boxes, members(system)) for system in SYSTEMS]
+    for (_, bottom), (top, _) in zip(bands, bands[1:]):
+        assert bottom < top, bands
+    assert_no_overlap(scene)
+    assert_no_arrow_crosses_a_box(scene)
+    assert label_collisions(scene) == ([], [])
+    # Every system's boxes line up with the first system's left edge.
+    assert {round(min(boxes[n].scene_rect().left() for n in members(s)), 1) for s in SYSTEMS} == {
+        round(min(boxes[n].scene_rect().left() for n in members("shop")), 1)
+    }
+
+
+def test_a_two_box_system_is_laid_out_straight(scene):
+    boxes = three_systems(scene)
+    scene.auto_layout(LEFT_TO_RIGHT)
+    start, end = boxes["Web Storefront"].arrows[0].endpoints()
+    assert start.y() == pytest.approx(end.y())
+    assert boxes["Web Storefront"].pos().y() == pytest.approx(boxes["Order API"].pos().y())
+    assert boxes["Help Widget"].pos().y() == pytest.approx(boxes["Ticket API"].pos().y())
+    assert boxes["Web Storefront"].pos().x() < boxes["Order API"].pos().x()
+
+
+def test_every_system_starts_in_its_own_first_column(scene):
+    boxes = three_systems(scene)
+    scene.auto_layout(LEFT_TO_RIGHT)
+    assert boxes["Nightly Job"].pos().x() == pytest.approx(boxes["Help Widget"].pos().x(), abs=60)
+    assert boxes["Nightly Job"].scene_rect().left() == pytest.approx(
+        boxes["Web Storefront"].scene_rect().left()
+    )
+    assert boxes["Help Widget"].pos().x() < boxes["Ticket API"].pos().x() < boxes["Agent Desk"].pos().x()
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_loose_boxes_are_set_aside_in_a_row_of_their_own(scene, direction):
+    boxes = three_systems(scene)
+    scene.auto_layout(direction)
+    systems_bottom = max(band(boxes, members(s))[1] for s in SYSTEMS)
+    loose_tops = {round(boxes[n].scene_rect().top(), 1) for n in LOOSE}
+    assert len(loose_tops) == 1  # one row
+    assert min(boxes[n].scene_rect().top() for n in LOOSE) > systems_bottom
+    xs = [boxes[n].pos().x() for n in LOOSE]
+    assert xs == sorted(xs)  # in the order they were made
+    assert_no_overlap(scene)
+
+
+def test_many_loose_boxes_wrap_instead_of_making_one_very_wide_row(scene):
+    boxes = three_systems(scene)
+    extra = [scene.add_box(QPointF(0, 0), f"Idea {i}") for i in range(30)]
+    scene.auto_layout(LEFT_TO_RIGHT)
+    left = min(b.scene_rect().left() for b in boxes.values())
+    system_right = max(boxes[n].scene_rect().right() for s in SYSTEMS for n in members(s))
+    loose = [boxes[n] for n in LOOSE] + extra
+    assert len({round(b.pos().y()) for b in loose}) > 1
+    limit = max(system_right - left, layout.LOOSE_ROW_WIDTH)
+    assert max(b.scene_rect().right() for b in loose) - left <= limit + 1e-6
+    assert_no_overlap(scene)
+
+
+def test_only_loose_boxes_make_a_single_row(scene):
+    made = [scene.add_box(QPointF(i, i), f"Idea {i}") for i in range(5)]
+    scene.auto_layout()
+    assert len({round(b.pos().y()) for b in made}) == 1
+    assert_no_overlap(scene)
+
+
+def test_one_connected_diagram_is_unchanged_by_blocks(scene):
+    # Joined only through a box in the middle, so still one block.
+    a, b, c = (scene.add_box(QPointF(0, 0), n) for n in "ABC")
+    scene.add_arrow(a, b)
+    scene.add_arrow(c, b)
+    scene.auto_layout()
+    assert a.pos().x() == pytest.approx(c.pos().x())
+    assert a.pos().x() < b.pos().x()
+
+
+def test_pure_layout_blocks_start_from_their_own_first_column():
+    result = layered_layout([SIZE] * 7, [(0, 1), (1, 2), (3, 4), (5, 6)])
+    assert result.layers == [0, 1, 2, 0, 1, 0, 1]
+    ys = [round(y) for _, y in result.centers]
+    assert ys[0] == ys[1] == ys[2] < ys[3] == ys[4] < ys[5] == ys[6]
+
+
+def test_laying_out_systems_twice_changes_nothing(scene):
+    three_systems(scene)
+    scene.auto_layout()
+    count = scene.undo_stack.count()
+    scene.auto_layout()
+    assert scene.undo_stack.count() == count
