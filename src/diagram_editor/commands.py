@@ -128,33 +128,38 @@ class MoveCommand(QUndoCommand):
 
 
 class LayoutCommand(QUndoCommand):
-    """Put boxes in new places and give arrows new routes, as one step."""
+    """Put boxes in new places, give arrows new routes and move labels, as one step."""
 
     def __init__(
         self,
         moves: dict[BoxItem, tuple[QPointF, QPointF]],
         routes: dict[ArrowItem, tuple[list[QPointF], list[QPointF]]],
+        labels: dict[ArrowItem, tuple[float, float]],
     ) -> None:
-        """``moves`` maps each box to its (old, new) position and ``routes``
-        each arrow to its (old, new) waypoints."""
+        """``moves`` maps each box to its (old, new) position, ``routes`` each
+        arrow to its (old, new) waypoints and ``labels`` each arrow to its
+        (old, new) label position."""
         super().__init__("Layout")
         self.moves = {box: (QPointF(old), QPointF(new)) for box, (old, new) in moves.items()}
         self.routes = {
             arrow: ([QPointF(p) for p in old], [QPointF(p) for p in new])
             for arrow, (old, new) in routes.items()
         }
+        self.labels = dict(labels)
 
     def redo(self) -> None:
-        for box, (_, new) in self.moves.items():
-            box.setPos(new)
-        for arrow, (_, new) in self.routes.items():
-            arrow.set_waypoints(new)
+        self._apply(1)
 
     def undo(self) -> None:
-        for box, (old, _) in self.moves.items():
-            box.setPos(old)
-        for arrow, (old, _) in self.routes.items():
-            arrow.set_waypoints(old)
+        self._apply(0)
+
+    def _apply(self, which: int) -> None:
+        for box, positions in self.moves.items():
+            box.setPos(positions[which])
+        for arrow, points in self.routes.items():
+            arrow.set_waypoints(points[which])
+        for arrow, position in self.labels.items():
+            arrow.set_label_position(position[which])
 
 
 class ReconnectArrowCommand(QUndoCommand):

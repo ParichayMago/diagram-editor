@@ -469,7 +469,10 @@ class ArrowItem(QGraphicsPathItem):
         return best_along / total
 
     def _point_at(self, fraction: float) -> QPointF:
-        points = self._route()
+        return self._point_on(self._route(), fraction)
+
+    @staticmethod
+    def _point_on(points: list[QPointF], fraction: float) -> QPointF:
         if len(points) == 2:
             return points[0] + (points[1] - points[0]) * fraction
         lengths = [QLineF(a, b).length() for a, b in zip(points, points[1:])]
@@ -670,14 +673,10 @@ class ArrowItem(QGraphicsPathItem):
         self.setPath(whole)
         self._place_label()
 
-    def _place_label(self) -> None:
-        layout = self._layout()
-        if layout is None:
-            self.label.finish_editing()
-            self.label.setVisible(False)
-            return
+    def _label_rect(self, layout, route: list[QPointF], fraction: float) -> QRectF:
+        """Where the label would sit, in scene coordinates, at ``fraction`` along the arrow."""
         normal, offset = layout[2], layout[3]
-        mid = self._point_at(self.label_position)
+        mid = self._point_on(route, fraction)
         text_rect = self.label.boundingRect()
         if offset:
             # Move the label out to this arrow's side of the pair, far enough
@@ -687,7 +686,32 @@ class ArrowItem(QGraphicsPathItem):
                 text_rect.width() * abs(normal.x()) + text_rect.height() * abs(normal.y())
             ) / 2
             mid = between + normal * max(offset, half_extent + ARROW_PAIR_LABEL_GAP)
-        self.label.setPos(mid.x() - text_rect.width() / 2, mid.y() - text_rect.height() / 2)
+        return QRectF(
+            mid.x() - text_rect.width() / 2,
+            mid.y() - text_rect.height() / 2,
+            text_rect.width(),
+            text_rect.height(),
+        )
+
+    def label_rects(self, fractions: list[float]) -> list[QRectF]:
+        """Where the label would sit at each of ``fractions`` along the arrow.
+
+        Empty if the boxes overlap and the arrow isn't drawn.
+        """
+        layout = self._layout()
+        route = self._route()
+        if layout is None or route is None:
+            return []
+        return [self._label_rect(layout, route, f) for f in fractions]
+
+    def _place_label(self) -> None:
+        layout = self._layout()
+        if layout is None:
+            self.label.finish_editing()
+            self.label.setVisible(False)
+            return
+        rect = self._label_rect(layout, self._route(), self.label_position)
+        self.label.setPos(rect.x(), rect.y())
         # An empty label is invisible, so it doesn't catch clicks meant for
         # the boxes it now sits above.
         self.label.setVisible(bool(self.text) or self.label.is_editing())

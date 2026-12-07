@@ -23,9 +23,13 @@ from diagram_editor.items import (
     BoxItem,
     EditableLabel,
 )
-from diagram_editor.layout import layered_layout
+from diagram_editor.layout import choose_label_spots, layered_layout
 
 SCENE_EXTENT = 20000.0
+# How far along an arrow, in steps, a label may be tried, and how much
+# wider than needed the gaps between columns get while labels don't fit.
+LABEL_STEPS = 64
+LABEL_SPREADS = (1.0, 1.4, 2.0, 3.0)
 
 
 def _same_place(a: QPointF, b: QPointF) -> bool:
@@ -164,46 +168,114 @@ class DiagramScene(QGraphicsScene):
         """Arrange every box in columns left to right, following the arrows.
 
         Arrows that would run over other boxes are routed through the gaps
-        between them. One undoable step. The diagram keeps its centre, so it
-        stays in view.
+        between them, and every label is moved to a place along its arrow where
+        it covers no box and no other label. One undoable step. The diagram
+        keeps its centre, so it stays in view.
         """
         boxes = self._boxes
         if not boxes:
             return
         index = {box: i for i, box in enumerate(boxes)}
-        result = layered_layout(
-            [(box.rect().width(), box.rect().height()) for box in boxes],
-            [(index[a.source], index[a.target]) for a in self._arrows],
-        )
+        arrows = self._arrows
+        old_positions = [box.pos() for box in boxes]
+        old_routes = [list(arrow.waypoints) for arrow in arrows]
         old_bounds = QRectF()
-        new_bounds = QRectF()
-        for box, (x, y) in zip(boxes, result.centers):
+        for box in boxes:
             old_bounds = old_bounds.united(box.scene_rect())
-            size = box.rect()
-            new_bounds = new_bounds.united(
-                QRectF(x - size.width() / 2, y - size.height() / 2, size.width(), size.height())
-            )
-        shift = old_bounds.center() - new_bounds.center()
+        label_sizes = [
+            (arrow.label.boundingRect().width(), arrow.label.boundingRect().height())
+            if arrow.text else (0.0, 0.0)
+            for arrow in arrows
+        ]
+        pairs = [(index[a.source], index[a.target]) for a in arrows]
+
+        # Try the layout in place, widening the gaps between columns while some
+        # label still has no clear spot, then put everything back for the command.
+        try:
+            for spread in LABEL_SPREADS:
+                result = layered_layout(
+                    [(box.rect().width(), box.rect().height()) for box in boxes],
+                    pairs, label_sizes, spread,
+                )
+                new_bounds = QRectF()
+                for box, (x, y) in zip(boxes, result.centers):
+                    size = box.rect()
+                    new_bounds = new_bounds.united(QRectF(
+                        x - size.width() / 2, y - size.height() / 2, size.width(), size.height()
+                    ))
+                shift = old_bounds.center() - new_bounds.center()
+                for box, (x, y) in zip(boxes, result.centers):
+                    box.setPos(QPointF(x, y) + shift)
+                for arrow, route in zip(arrows, result.routes):
+                    arrow.waypoints = [QPointF(x, y) + shift for x, y in route]
+                    arrow.update_path()
+                new_positions = [box.pos() for box in boxes]
+                new_routes = [list(arrow.waypoints) for arrow in arrows]
+                spots, unresolved = self._choose_label_spots()
+                if not unresolved:
+                    break
+        finally:
+            for box, pos in zip(boxes, old_positions):
+                box.setPos(pos)
+            for arrow, route in zip(arrows, old_routes):
+                arrow.set_waypoints(route)
+
         moves = {
-            box: (box.pos(), QPointF(x, y) + shift)
-            for box, (x, y) in zip(boxes, result.centers)
+            box: (old, new)
+            for box, old, new in zip(boxes, old_positions, new_positions)
+            if not _same_place(old, new)
         }
-        moves = {box: m for box, m in moves.items() if not _same_place(*m)}
         routes = {}
-        for arrow, route in zip(self._arrows, result.routes):
-            new = [QPointF(x, y) + shift for x, y in route]
-            old = arrow.waypoints
+        for arrow, old, new in zip(arrows, old_routes, new_routes):
             if len(new) != len(old) or not all(_same_place(a, b) for a, b in zip(old, new)):
                 routes[arrow] = (old, new)
-        if moves or routes:
-            self.push(LayoutCommand(moves, routes))
+        labels = {
+            arrow: (arrow.label_position, position)
+            for arrow, position in spots.items()
+            if abs(arrow.label_position - position) > 1e-4
+        }
+        if moves or routes or labels:
+            self.push(LayoutCommand(moves, routes, labels))
+
+        notes = []
         if result.backward_arrows:
-            self.notice.emit(
+            notes.append(
                 f"{result.backward_arrows} arrow{'s' if result.backward_arrows > 1 else ''} "
                 "close loops, so they point back to the left."
             )
-        elif not (moves or routes):
+        if unresolved:
+            notes.append(
+                f"{unresolved} label{'s' if unresolved > 1 else ''} couldn't be kept clear "
+                "of boxes and other labels."
+            )
+        if notes:
+            self.notice.emit(" ".join(notes))
+        elif not (moves or routes or labels):
             self.notice.emit("The diagram is already laid out.")
+
+    def _choose_label_spots(self) -> tuple[dict[ArrowItem, float], int]:
+        """Where each labelled arrow's label goes, given where boxes and arrows are now.
+
+        Returns the fraction along its arrow for each, and how many labels have
+        no spot clear of every box and every other label.
+        """
+        fractions = sorted(
+            (i / LABEL_STEPS for i in range(LABEL_STEPS + 1)),
+            key=lambda f: (abs(f - DEFAULT_LABEL_POSITION), f),
+        )
+        labelled = [arrow for arrow in self._arrows if arrow.text]
+        candidates = [
+            [(r.left(), r.top(), r.right(), r.bottom()) for r in arrow.label_rects(fractions)]
+            for arrow in labelled
+        ]
+        rects = [box.scene_rect() for box in self._boxes]
+        chosen, unresolved = choose_label_spots(
+            [(r.left(), r.top(), r.right(), r.bottom()) for r in rects], candidates
+        )
+        return (
+            {arrow: fractions[k] for arrow, k in zip(labelled, chosen) if k is not None},
+            unresolved,
+        )
 
     def rename(self, item: BoxItem | ArrowItem, text: str) -> None:
         """Set a box's name or an arrow's label."""

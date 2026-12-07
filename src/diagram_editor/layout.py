@@ -21,6 +21,10 @@ such arrow reserves a lane in every column it crosses, a free strip between two
 boxes (or above or below them all), and runs along it. The slanted parts of a
 route lie in the empty gaps between columns, so a route never touches a box.
 Arrows whose straight line is already clear get no route.
+
+Arrow labels are given room too: each gap between columns is made wide enough
+for the labels of the arrows that cross it, and ``choose_label_spots`` then
+finds a place along each arrow where its label covers no box and no other label.
 """
 
 from __future__ import annotations
@@ -28,6 +32,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 LAYER_GAP = 120.0
+# Space kept on each side of a label that sits between two columns.
+LABEL_MARGIN = 12.0
+# Space kept between a label and the boxes and labels near it.
+LABEL_CLEARANCE = 4.0
+LABEL_CELL = 128.0
 NODE_GAP = 40.0
 SWEEPS = 12
 # Distance between neighbouring lanes in a column, which carry arrows only.
@@ -49,9 +58,16 @@ class LayoutResult:
 
 
 def layered_layout(
-    sizes: list[tuple[float, float]], arrows: list[tuple[int, int]]
+    sizes: list[tuple[float, float]],
+    arrows: list[tuple[int, int]],
+    label_sizes: list[tuple[float, float]] | None = None,
+    spread: float = 1.0,
 ) -> LayoutResult:
-    """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices."""
+    """Place boxes of the given (width, height) sizes. ``arrows`` are (source, target) indices.
+
+    ``label_sizes`` gives each arrow's label size, (0, 0) for none; the gaps
+    between columns are widened to fit them. ``spread`` scales every gap between columns.
+    """
     count = len(sizes)
     if count == 0:
         return LayoutResult([], 0, [], [])
@@ -59,9 +75,26 @@ def layered_layout(
     arrow_edges, backward = _acyclic_edges(count, arrows)
     layers = _assign_layers(count, list(dict.fromkeys(arrow_edges)))
     columns, chains = _order_columns(count, arrow_edges, layers)
-    centers, lanes, extents = _place(sizes, columns)
+    gaps = _column_gaps(layers, arrow_edges, label_sizes or [], spread)
+    centers, lanes, extents = _place(sizes, columns, gaps)
     routes = _route(sizes, arrows, arrow_edges, layers, columns, chains, centers, lanes, extents)
     return LayoutResult(centers, backward, layers, routes)
+
+
+def _column_gaps(
+    layers: list[int],
+    edges: list[tuple[int, int]],
+    label_sizes: list[tuple[float, float]],
+    spread: float,
+) -> list[float]:
+    """The space after each column. A label sits in the gap its arrow crosses
+    (the middle one, for an arrow that skips columns), so that gap fits its width."""
+    gaps = [LAYER_GAP] * max(max(layers), 0)
+    for (left, right), (width, _) in zip(edges, label_sizes):
+        if width > 0:
+            crossed = layers[left] + (layers[right] - layers[left] - 1) // 2
+            gaps[crossed] = max(gaps[crossed], width + 2 * LABEL_MARGIN)
+    return [gap * spread for gap in gaps]
 
 
 def _acyclic_edges(
@@ -409,7 +442,7 @@ def _crossings(
 
 
 def _place(
-    sizes: list[tuple[float, float]], columns: list[list[int]]
+    sizes: list[tuple[float, float]], columns: list[list[int]], gaps: list[float]
 ) -> tuple[list[tuple[float, float]], dict[int, float], list[tuple[float, float]]]:
     """Coordinates for the boxes, the vertical position of each lane, and the
     left and right edge of each column.
@@ -422,23 +455,23 @@ def _place(
     lanes: dict[int, float] = {}
     extents: list[tuple[float, float]] = []
     left = 0.0
-    for column in columns:
+    for layer, column in enumerate(columns):
         width = max((sizes[node][0] for node in column if node < count), default=0.0)
         heights = [sizes[node][1] if node < count else 0.0 for node in column]
-        gaps = [
+        spaces = [
             NODE_GAP if column[i] < count or column[i + 1] < count else LANE_GAP
             for i in range(len(column) - 1)
         ]
-        top = -(sum(heights) + sum(gaps)) / 2
+        top = -(sum(heights) + sum(spaces)) / 2
         for i, node in enumerate(column):
             middle = top + heights[i] / 2
             if node < count:
                 centers[node] = (left + width / 2, middle)
             else:
                 lanes[node] = middle
-            top += heights[i] + (gaps[i] if i < len(gaps) else 0.0)
+            top += heights[i] + (spaces[i] if i < len(spaces) else 0.0)
         extents.append((left, left + width))
-        left += width + LAYER_GAP
+        left += width + (gaps[layer] if layer < len(gaps) else 0.0)
     return centers, lanes, extents
 
 
@@ -503,3 +536,92 @@ def _segment_hits(start, end, left, top, right, bottom) -> bool:
             if entering > leaving:
                 return False
     return True
+
+
+Rect = tuple[float, float, float, float]  # left, top, right, bottom
+
+
+class _Grid:
+    """Rectangles bucketed by area, to find the ones near a given rectangle quickly."""
+
+    def __init__(self) -> None:
+        self._cells: dict[tuple[int, int], list[Rect]] = {}
+
+    @staticmethod
+    def _cells_of(rect: Rect):
+        left, top, right, bottom = rect
+        for i in range(int(left // LABEL_CELL), int(right // LABEL_CELL) + 1):
+            for j in range(int(top // LABEL_CELL), int(bottom // LABEL_CELL) + 1):
+                yield i, j
+
+    def add(self, rect: Rect) -> None:
+        for cell in self._cells_of(rect):
+            self._cells.setdefault(cell, []).append(rect)
+
+    def overlap(self, rect: Rect) -> float:
+        """Total area of ``rect`` covered by the rectangles in the grid (some twice, at worst)."""
+        left, top, right, bottom = rect
+        total = 0.0
+        seen = set()
+        for cell in self._cells_of(rect):
+            for other in self._cells.get(cell, ()):
+                if id(other) in seen:
+                    continue
+                seen.add(id(other))
+                width = min(right, other[2]) - max(left, other[0])
+                height = min(bottom, other[3]) - max(top, other[1])
+                if width > 0 and height > 0:
+                    total += width * height
+        return total
+
+
+def _grown(rect: Rect, by: float) -> Rect:
+    return rect[0] - by, rect[1] - by, rect[2] + by, rect[3] + by
+
+
+def choose_label_spots(
+    boxes: list[Rect], candidates: list[list[Rect]]
+) -> tuple[list[int | None], int]:
+    """Pick where each arrow's label goes.
+
+    ``candidates[i]`` lists the places arrow i's label could sit, best first
+    (empty for an arrow without a label). Returns, for each arrow, the index of
+    the place chosen (None if it has none), and how many labels could not be
+    given a place clear of every box and every other label; those get the
+    place that covers least.
+
+    Arrows with the fewest places clear of boxes choose first, since they have
+    the least room to give way.
+    """
+    box_grid = _Grid()
+    for box in boxes:
+        box_grid.add(_grown(box, LABEL_CLEARANCE))
+
+    clear: dict[int, list[int]] = {}
+    for i, places in enumerate(candidates):
+        if places:
+            clear[i] = [k for k, place in enumerate(places) if not box_grid.overlap(place)]
+
+    chosen: list[int | None] = [None] * len(candidates)
+    label_grid = _Grid()
+    unresolved = 0
+    order = sorted(clear, key=lambda i: (not clear[i], len(clear[i]), i))
+    for i in order:
+        places = candidates[i]
+        pick = next(
+            (k for k in clear[i] if not label_grid.overlap(_grown(places[k], LABEL_CLEARANCE))),
+            None,
+        )
+        if pick is None:
+            unresolved += 1
+            pick = min(
+                range(len(places)),
+                key=lambda k: (
+                    box_grid.overlap(places[k])
+                    + label_grid.overlap(_grown(places[k], LABEL_CLEARANCE)),
+                    k,
+                ),
+            )
+        chosen[i] = pick
+        label_grid.add(places[pick])
+    return chosen, unresolved

@@ -5,7 +5,7 @@ from PySide6.QtCore import QPointF, QRectF
 
 from diagram_editor import document
 from diagram_editor.layout import _segment_hits as segment_hits
-from diagram_editor.layout import layered_layout
+from diagram_editor.layout import choose_label_spots, layered_layout
 
 SIZE = (120.0, 50.0)
 
@@ -385,3 +385,112 @@ def test_platform_in_the_editor_has_seven_columns(scene):
         is_callback = arrow.text == "callback"
         points = drawn_points(arrow)
         assert (points[-1].x() < points[0].x()) == is_callback
+
+
+def visible_labels(scene):
+    return [(a, a.label.sceneBoundingRect()) for a in scene.arrows() if a.text]
+
+
+def label_collisions(scene):
+    """(labels lying on a box, pairs of labels lying on each other)."""
+    labels = visible_labels(scene)
+    on_boxes = [
+        (a.text, box.name)
+        for a, rect in labels
+        for box in scene.boxes()
+        if rect.intersects(box.scene_rect())
+    ]
+    on_each_other = [
+        (a.text, b.text)
+        for i, (a, ra) in enumerate(labels)
+        for b, rb in labels[i + 1:]
+        if ra.intersects(rb)
+    ]
+    return on_boxes, on_each_other
+
+
+def test_dragged_labels_do_not_stay_on_boxes_after_layout(scene):
+    """A label dragged along its arrow keeps its fraction when the arrow gets much shorter."""
+    boxes = {n: scene.add_box(QPointF(x, 0), n) for n, x in [
+        ("Orders", 0), ("Warehouse Dispatch", 900), ("Payments", 0 + 5), ("Fraud Check", 1800)]}
+    boxes["Payments"].setPos(QPointF(0, 400))
+    pickup = scene.add_arrow(boxes["Orders"], boxes["Warehouse Dispatch"], "book pickup")
+    score = scene.add_arrow(boxes["Payments"], boxes["Fraud Check"], "score payment")
+    scene.add_arrow(boxes["Orders"], boxes["Payments"], "charge")
+    pickup.set_label_position(0.97)
+    score.set_label_position(0.04)
+    scene.auto_layout()
+    assert label_collisions(scene) == ([], [])
+    assert 0.0 < pickup.label_position < 1.0
+
+
+def test_labels_clear_of_boxes_and_each_other_in_a_busy_platform(scene):
+    tiers, arrows, callbacks = platform(1)
+    boxes = [scene.add_box(QPointF(i, i), f"service-{i}") for i in range(200)]
+    words = ["POST /orders", "callback", "order.created", "reserve stock", "score payment",
+             "GET /inventory/{sku}/availability", "ack", "book pickup"]
+    for n, (source, target) in enumerate(arrows):
+        text = "callback" if (source, target) in callbacks else words[n % len(words)]
+        scene.add_arrow(boxes[source], boxes[target], text)
+    notices = []
+    scene.notice.connect(notices.append)
+    scene.auto_layout()
+    assert label_collisions(scene) == ([], [])
+    assert not any("label" in n for n in notices)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_labels_stay_clear_in_random_diagrams_with_loops(scene, seed):
+    random_diagram(scene, 40, 61, seed, loops=True)
+    scene.auto_layout()
+    assert label_collisions(scene) == ([], [])
+
+
+def test_gap_between_columns_fits_the_label_between_them(scene):
+    a = scene.add_box(QPointF(0, 0), "A")
+    b = scene.add_box(QPointF(10, 0), "B")
+    arrow = scene.add_arrow(a, b, "a rather long label for the arrow, much wider than the usual gap")
+    scene.auto_layout()
+    gap = b.scene_rect().left() - a.scene_rect().right()
+    assert gap >= arrow.label.boundingRect().width()
+    assert label_collisions(scene) == ([], [])
+
+
+def test_label_placement_is_undone_with_the_layout(scene):
+    tangle(scene, "ABCD", [("A", "B"), ("B", "C"), ("A", "D")])
+    for arrow in scene.arrows():
+        arrow.text = "label"
+        arrow.set_label_position(0.9)
+    before = [a.label_position for a in scene.arrows()]
+    positions = [b.pos() for b in scene.boxes()]
+    scene.auto_layout()
+    scene.undo()
+    assert [a.label_position for a in scene.arrows()] == before
+    assert [b.pos() for b in scene.boxes()] == positions
+    scene.redo()
+    assert label_collisions(scene) == ([], [])
+
+
+def test_relayout_with_labels_changes_nothing(scene):
+    random_diagram(scene, 25, 40, 4)
+    scene.auto_layout()
+    count = scene.undo_stack.count()
+    scene.auto_layout()
+    assert scene.undo_stack.count() == count
+
+
+def test_labels_with_no_clear_spot_are_counted_and_get_the_least_bad_one():
+    box = (0.0, 0.0, 100.0, 50.0)
+    on_box = (10.0, 10.0, 60.0, 30.0)
+    mostly_off = (80.0, 10.0, 130.0, 30.0)
+    chosen, unresolved = choose_label_spots([box], [[on_box, mostly_off], [(200.0, 0.0, 250.0, 20.0)], []])
+    assert chosen == [1, 0, None]
+    assert unresolved == 1
+
+
+def test_labels_that_would_touch_are_kept_apart():
+    free_a = [(0.0, 0.0, 50.0, 20.0), (0.0, 100.0, 50.0, 120.0)]
+    free_b = [(0.0, 0.0, 50.0, 20.0)]
+    chosen, unresolved = choose_label_spots([], [free_a, free_b])
+    # b has only one place, so a, which has room to give way, takes its second.
+    assert chosen == [1, 0] and unresolved == 0
