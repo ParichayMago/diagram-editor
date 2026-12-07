@@ -1,0 +1,153 @@
+"""Undoable edits to a diagram.
+
+Every change a user makes goes through one of these commands on the scene's
+QUndoStack. Commands keep the actual box and arrow objects, so undoing a
+delete puts back the same items with their names, labels, ids and positions,
+and at the same place in the saved file's order.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QPointF
+from PySide6.QtGui import QUndoCommand
+
+from diagram_editor.items import ArrowItem, BoxItem
+
+if TYPE_CHECKING:
+    from diagram_editor.scene import DiagramScene
+
+# Commands sharing this id are offered to each other for merging; only
+# AddBoxCommand accepts, absorbing the naming of a box it just created.
+NAMING_MERGE_ID = 1
+
+
+def describe_box(box: BoxItem) -> str:
+    return f"“{box.name}”" if box.name else "untitled box"
+
+
+class AddBoxCommand(QUndoCommand):
+    def __init__(self, scene: DiagramScene, box: BoxItem, naming: bool = False) -> None:
+        super().__init__("Add box")
+        self.scene = scene
+        self.box = box
+        # True while the box was created for typing its name straight away;
+        # that first name then belongs to this command.
+        self._naming = naming
+
+    def redo(self) -> None:
+        self.scene._insert_box(self.box)
+
+    def undo(self) -> None:
+        self.scene._detach_box(self.box)
+
+    def id(self) -> int:
+        return NAMING_MERGE_ID
+
+    def mergeWith(self, other: QUndoCommand) -> bool:
+        if self._naming and isinstance(other, RenameCommand) and other.item is self.box:
+            self._naming = False
+            self.setText(f"Add box {describe_box(self.box)}")
+            return True
+        return False
+
+
+class AddArrowCommand(QUndoCommand):
+    def __init__(self, scene: DiagramScene, arrow: ArrowItem) -> None:
+        super().__init__("Add arrow")
+        self.scene = scene
+        self.arrow = arrow
+
+    def redo(self) -> None:
+        self.scene._insert_arrow(self.arrow)
+
+    def undo(self) -> None:
+        self.scene._detach_arrow(self.arrow)
+
+
+class DeleteCommand(QUndoCommand):
+    """Delete boxes and arrows, including every arrow attached to a deleted box."""
+
+    def __init__(
+        self, scene: DiagramScene, boxes: list[BoxItem], arrows: list[ArrowItem]
+    ) -> None:
+        super().__init__()
+        self.scene = scene
+        all_arrows = set(arrows)
+        for box in boxes:
+            all_arrows.update(box.arrows)
+        box_order = scene.boxes()
+        arrow_order = scene.arrows()
+        self.boxes = sorted(set(boxes), key=box_order.index)
+        self.arrows = sorted(all_arrows, key=arrow_order.index)
+        self.box_indices = [box_order.index(b) for b in self.boxes]
+        self.arrow_indices = [arrow_order.index(a) for a in self.arrows]
+        if len(self.boxes) == 1 and not set(arrows) - set(self.boxes[0].arrows):
+            self.setText(f"Delete {describe_box(self.boxes[0])}")
+        elif not self.boxes and len(self.arrows) == 1:
+            self.setText("Delete arrow")
+        else:
+            self.setText(f"Delete {len(self.boxes) + len(self.arrows)} items")
+
+    def redo(self) -> None:
+        for arrow in reversed(self.arrows):
+            self.scene._detach_arrow(arrow)
+        for box in reversed(self.boxes):
+            self.scene._detach_box(box)
+
+    def undo(self) -> None:
+        # Inserting in ascending order at the recorded indices rebuilds the
+        # original order exactly.
+        for box, index in zip(self.boxes, self.box_indices):
+            self.scene._insert_box(box, index)
+        for arrow, index in zip(self.arrows, self.arrow_indices):
+            self.scene._insert_arrow(arrow, index)
+        self.scene.clearSelection()
+        for item in [*self.boxes, *self.arrows]:
+            item.setSelected(True)
+
+
+class MoveCommand(QUndoCommand):
+    def __init__(self, moves: dict[BoxItem, tuple[QPointF, QPointF]]) -> None:
+        """``moves`` maps each box to its (old, new) position."""
+        if len(moves) == 1:
+            text = f"Move {describe_box(next(iter(moves)))}"
+        else:
+            text = f"Move {len(moves)} boxes"
+        super().__init__(text)
+        self.moves = {box: (QPointF(old), QPointF(new)) for box, (old, new) in moves.items()}
+
+    def redo(self) -> None:
+        for box, (_, new) in self.moves.items():
+            box.setPos(new)
+
+    def undo(self) -> None:
+        for box, (old, _) in self.moves.items():
+            box.setPos(old)
+
+
+class RenameCommand(QUndoCommand):
+    """Change a box's name or an arrow's label."""
+
+    def __init__(self, item: BoxItem | ArrowItem, before: str, after: str) -> None:
+        super().__init__("Rename box" if isinstance(item, BoxItem) else "Edit arrow label")
+        self.item = item
+        self.before = before
+        self.after = after
+
+    def _set(self, text: str) -> None:
+        if self.item.label.toPlainText() != text:
+            self.item.label.setPlainText(text)
+
+    def redo(self) -> None:
+        self._set(self.after)
+
+    def undo(self) -> None:
+        self._set(self.before)
+
+    def id(self) -> int:
+        return NAMING_MERGE_ID
+
+    def mergeWith(self, other: QUndoCommand) -> bool:
+        return False

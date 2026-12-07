@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
 )
 
 from diagram_editor import document
-from diagram_editor.items import EditableLabel
 from diagram_editor.scene import DiagramScene, Mode
 
 MIN_ZOOM = 0.1
@@ -104,10 +103,13 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self._hint, 1)
 
         self._build_file_menu()
+        self._build_edit_menu()
         self._build_toolbar()
         self.scene.mode_changed.connect(self._on_mode_changed)
         self._on_mode_changed(self.scene.mode)
-        self.scene.contents_changed.connect(lambda: self.setWindowModified(True))
+        # Unsaved changes are whatever lies between the saved point in the undo
+        # history and now, so undoing back to the saved state clears the mark.
+        self.scene.undo_stack.cleanChanged.connect(self._on_clean_changed)
         self._update_title()
 
     # Files
@@ -132,12 +134,54 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.quit_action)
 
+    # Edit menu
+
+    def _build_edit_menu(self) -> None:
+        menu = self.menuBar().addMenu("&Edit")
+        stack = self.scene.undo_stack
+
+        self.undo_action = QAction("&Undo", self, shortcut=QKeySequence.Undo)
+        self.undo_action.triggered.connect(self.scene.undo)
+        redo_keys = [QKeySequence(QKeySequence.Redo)]
+        if QKeySequence("Ctrl+Y") not in redo_keys:
+            redo_keys.append(QKeySequence("Ctrl+Y"))
+        if QKeySequence("Ctrl+Shift+Z") not in redo_keys:
+            redo_keys.append(QKeySequence("Ctrl+Shift+Z"))
+        self.redo_action = QAction("&Redo", self)
+        self.redo_action.setShortcuts(redo_keys)
+        self.redo_action.triggered.connect(self.scene.redo)
+
+        # Bound methods rather than lambdas, so Qt drops the connections when
+        # the window is destroyed before the stack.
+        stack.indexChanged.connect(self._refresh_undo_actions)
+        stack.cleanChanged.connect(self._refresh_undo_actions)
+        self._refresh_undo_actions()
+
+        self.delete_menu_action = QAction("&Delete", self)
+        self.delete_menu_action.triggered.connect(self.scene.delete_selected)
+        menu.addAction(self.undo_action)
+        menu.addAction(self.redo_action)
+        menu.addSeparator()
+        menu.addAction(self.delete_menu_action)
+
+    def _refresh_undo_actions(self, *_args) -> None:
+        stack = self.scene.undo_stack
+        undo_text, redo_text = stack.undoText(), stack.redoText()
+        self.undo_action.setText(f"&Undo {undo_text}" if undo_text else "&Undo")
+        self.redo_action.setText(f"&Redo {redo_text}" if redo_text else "&Redo")
+        self.undo_action.setEnabled(stack.canUndo())
+        self.redo_action.setEnabled(stack.canRedo())
+
+    def _on_clean_changed(self, clean: bool) -> None:
+        self.setWindowModified(not clean)
+
     def _update_title(self) -> None:
         name = self.file_path.name if self.file_path else "Untitled"
         self.setWindowTitle(f"{name}[*] — Diagram Editor")
 
     def _set_clean(self, path: Path | None) -> None:
         self.file_path = path
+        self.scene.undo_stack.setClean()
         self.setWindowModified(False)
         self._update_title()
 
@@ -194,7 +238,7 @@ class MainWindow(QMainWindow):
         return self._write(path)
 
     def _write(self, path: Path) -> bool:
-        self._finish_label_editing()
+        self.scene.commit_editing()
         try:
             document.save_file(self.scene, path)
         except document.DiagramFileError as error:
@@ -204,13 +248,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {path}", STATUS_TIMEOUT_MS)
         return True
 
-    def _finish_label_editing(self) -> None:
-        focus = self.scene.focusItem()
-        if isinstance(focus, EditableLabel):
-            focus.finish_editing()
-
     def maybe_save(self) -> bool:
         """Offer to save unsaved changes. Returns False if the user cancelled."""
+        self.scene.commit_editing()
         if not self.isWindowModified():
             return True
         answer = self.ask_save_changes()

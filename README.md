@@ -23,6 +23,7 @@ python3 -m venv .venv
 - **Move**: drag a box. Drag on empty canvas to select several, then drag them together.
 - **Connect**: Shift-drag from one box to another, or switch to *Connect* mode (C) and drag. Esc goes back to *Select*. Arrows going both ways between two boxes are drawn side by side, each with its own label.
 - **Delete**: select boxes or arrows and press Delete. Deleting a box removes its arrows.
+- **Undo / redo**: Ctrl+Z and Ctrl+Shift+Z (or Ctrl+Y), or the *Edit* menu, which names the step. Every change is undoable: adding, naming, moving, connecting, labelling and deleting. Undoing a delete brings back the boxes with all their arrows and labels. While you are typing a name, Ctrl+Z undoes the typing. Opening a file or starting a new diagram starts a fresh history.
 - **Zoom**: Ctrl+scroll wheel, Ctrl+= / Ctrl+- / Ctrl+0.
 - **Files**: *File* menu or Ctrl+N (new), Ctrl+O (open), Ctrl+S (save), Ctrl+Shift+S (save as). You're asked before unsaved changes are thrown away.
 

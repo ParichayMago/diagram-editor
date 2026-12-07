@@ -44,26 +44,33 @@ ARROW_LABEL_BORDER = QColor("#e2e8f0")
 ARROW_LABEL_TEXT = QColor("#2d3748")
 
 
-def notify_changed(item: QGraphicsItem) -> None:
-    """Tell the item's scene that saved content changed."""
-    scene = item.scene()
-    if scene is not None and hasattr(scene, "mark_changed"):
-        scene.mark_changed()
-
-
 class EditableLabel(QGraphicsTextItem):
-    """Text owned by a box or arrow that is edited in place."""
+    """Text owned by a box or arrow that is edited in place.
+
+    When an edit finishes with different text, the scene is told through
+    ``label_edited(owner, before, after)`` so it can record the change for undo.
+    While editing, Ctrl+Z undoes typing within the label.
+    """
 
     def __init__(self, owner: QGraphicsItem) -> None:
         super().__init__(owner)
         self._owner = owner
+        self._text_before = ""
+        # Tracked separately from the interaction flags because turning those
+        # off drops focus, which re-enters finish_editing through focusOutEvent.
+        self._editing = False
         self._stop_editing_state()
-        self.document().contentsChanged.connect(lambda: notify_changed(self))
 
     def is_editing(self) -> bool:
-        return bool(self.textInteractionFlags() & Qt.TextEditorInteraction)
+        return self._editing
 
     def start_editing(self) -> None:
+        if self._editing:
+            self.setFocus(Qt.OtherFocusReason)
+            return
+        self._editing = True
+        self._text_before = self.toPlainText()
+        self.document().clearUndoRedoStacks()
         self.setTextInteractionFlags(Qt.TextEditorInteraction)
         self.setAcceptedMouseButtons(Qt.AllButtons)
         self.setFocus(Qt.OtherFocusReason)
@@ -73,14 +80,20 @@ class EditableLabel(QGraphicsTextItem):
         self._owner.update()
 
     def finish_editing(self) -> None:
-        if not self.is_editing():
+        if not self._editing:
             return
+        self._editing = False
         self._stop_editing_state()
         cursor = self.textCursor()
         cursor.clearSelection()
         self.setTextCursor(cursor)
         self.clearFocus()
+        self.document().clearUndoRedoStacks()
         self._owner.update()
+        after = self.toPlainText()
+        scene = self.scene()
+        if after != self._text_before and hasattr(scene, "label_edited"):
+            scene.label_edited(self._owner, self._text_before, after)
 
     def _stop_editing_state(self) -> None:
         self.setTextInteractionFlags(Qt.NoTextInteraction)
@@ -194,7 +207,6 @@ class BoxItem(QGraphicsItem):
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
-            notify_changed(self)
             for arrow in self.arrows:
                 arrow.update_path()
         return super().itemChange(change, value)

@@ -151,6 +151,8 @@ def load_dict(scene: DiagramScene, data: Any) -> None:
         scene.add_arrow(
             by_id[arrow["source"]], by_id[arrow["target"]], arrow.get("label", "")
         )
+    # Opening a file is not an edit; it starts a fresh history.
+    scene.undo_stack.clear()
 
 
 def load_file(scene: DiagramScene, path: str | os.PathLike) -> None:

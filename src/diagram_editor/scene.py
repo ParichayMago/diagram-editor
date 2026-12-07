@@ -3,9 +3,16 @@ from __future__ import annotations
 from enum import Enum
 
 from PySide6.QtCore import QLineF, QPointF, Qt, Signal
-from PySide6.QtGui import QPen
+from PySide6.QtGui import QPen, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 
+from diagram_editor.commands import (
+    AddArrowCommand,
+    AddBoxCommand,
+    DeleteCommand,
+    MoveCommand,
+    RenameCommand,
+)
 from diagram_editor.items import SELECTION_COLOR, ArrowItem, BoxItem, EditableLabel
 
 SCENE_EXTENT = 20000.0
@@ -24,24 +31,24 @@ class DiagramScene(QGraphicsScene):
     """
 
     mode_changed = Signal(Mode)
-    # Emitted whenever something that gets saved changes: boxes or arrows
-    # added or removed, a box moved, or a name or label edited.
-    contents_changed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setSceneRect(
             -SCENE_EXTENT / 2, -SCENE_EXTENT / 2, SCENE_EXTENT, SCENE_EXTENT
         )
+        self.undo_stack = QUndoStack(self)
         self._mode = Mode.SELECT
         self._pending_source: BoxItem | None = None
         self._pending_line: QGraphicsLineItem | None = None
         # Kept in creation order so saved files list items in a stable order.
         self._boxes: list[BoxItem] = []
         self._arrows: list[ArrowItem] = []
+        # Every id handed out since the diagram was cleared, including boxes
+        # that are deleted but could come back through undo.
+        self._known_box_ids: set[str] = set()
         self._next_box_number = 1
-
-    # Model operations
+        self._press_positions: dict[BoxItem, QPointF] | None = None
 
     @property
     def mode(self) -> Mode:
@@ -60,23 +67,25 @@ class DiagramScene(QGraphicsScene):
     def arrows(self) -> list[ArrowItem]:
         return list(self._arrows)
 
-    def mark_changed(self) -> None:
-        self.contents_changed.emit()
+    # Undoable edits. Each pushes a command onto the undo stack.
 
-    def clear_diagram(self) -> None:
-        self._cancel_pending_connection()
-        self.set_mode(Mode.SELECT)
-        for box in list(self._boxes):
-            self.remove_box(box)
-        self._next_box_number = 1
+    def push(self, command: QUndoCommand) -> None:
+        self.commit_editing()
+        self.undo_stack.push(command)
 
-    def _new_box_id(self) -> str:
-        used = {box.box_id for box in self._boxes}
-        while True:
-            box_id = f"box-{self._next_box_number}"
-            self._next_box_number += 1
-            if box_id not in used:
-                return box_id
+    def undo(self) -> None:
+        self.commit_editing()
+        self.undo_stack.undo()
+
+    def redo(self) -> None:
+        self.commit_editing()
+        self.undo_stack.redo()
+
+    def commit_editing(self) -> None:
+        """Finish any name or label being typed, so it is recorded as an edit."""
+        focus = self.focusItem()
+        if isinstance(focus, EditableLabel):
+            focus.finish_editing()
 
     def add_box(
         self,
@@ -88,14 +97,12 @@ class DiagramScene(QGraphicsScene):
     ) -> BoxItem:
         box = BoxItem(name, box_id or self._new_box_id())
         box.setPos(pos)
-        self.addItem(box)
-        self._boxes.append(box)
+        self.push(AddBoxCommand(self, box, naming=edit))
         if select:
             self.clearSelection()
             box.setSelected(True)
         if edit:
             box.start_editing()
-        self.mark_changed()
         return box
 
     def add_arrow(
@@ -107,46 +114,93 @@ class DiagramScene(QGraphicsScene):
         if any(arrow.target is target for arrow in source.arrows if arrow.source is source):
             return None
         arrow = ArrowItem(source, target, label)
-        source.arrows.append(arrow)
-        target.arrows.append(arrow)
-        self.addItem(arrow)
-        self._arrows.append(arrow)
-        partner = arrow.reverse()
-        if partner is not None:
-            partner.update_path()
-        self.mark_changed()
+        self.push(AddArrowCommand(self, arrow))
         return arrow
 
     def remove_arrow(self, arrow: ArrowItem) -> None:
-        for box in (arrow.source, arrow.target):
-            if arrow in box.arrows:
-                box.arrows.remove(arrow)
-        if arrow in self._arrows:
-            self._arrows.remove(arrow)
-        if arrow.scene() is self:
-            self.removeItem(arrow)
-        partner = arrow.reverse()
-        if partner is not None:
-            partner.update_path()
-        self.mark_changed()
+        self.push(DeleteCommand(self, [], [arrow]))
 
     def remove_box(self, box: BoxItem) -> None:
-        for arrow in list(box.arrows):
-            self.remove_arrow(arrow)
-        if box in self._boxes:
-            self._boxes.remove(box)
-        if box.scene() is self:
-            self.removeItem(box)
-        self.mark_changed()
+        """Delete a box together with its arrows."""
+        self.push(DeleteCommand(self, [box], []))
 
     def delete_selected(self) -> None:
         selected = self.selectedItems()
-        for item in selected:
-            if isinstance(item, ArrowItem):
-                self.remove_arrow(item)
-        for item in selected:
-            if isinstance(item, BoxItem):
-                self.remove_box(item)
+        boxes = [item for item in selected if isinstance(item, BoxItem)]
+        arrows = [item for item in selected if isinstance(item, ArrowItem)]
+        if boxes or arrows:
+            self.push(DeleteCommand(self, boxes, arrows))
+
+    def move_boxes(self, positions: dict[BoxItem, QPointF]) -> None:
+        moves = {
+            box: (box.pos(), QPointF(pos))
+            for box, pos in positions.items()
+            if box.pos() != pos
+        }
+        if moves:
+            self.push(MoveCommand(moves))
+
+    def rename(self, item: BoxItem | ArrowItem, text: str) -> None:
+        """Set a box's name or an arrow's label."""
+        before = item.label.toPlainText()
+        if text != before:
+            self.push(RenameCommand(item, before, text))
+
+    def label_edited(self, owner, before: str, after: str) -> None:
+        """Record text the user finished typing; it is already shown."""
+        self.push(RenameCommand(owner, before, after))
+
+    # Not undoable: replaces everything and forgets the history.
+
+    def clear_diagram(self) -> None:
+        self._cancel_pending_connection()
+        self.set_mode(Mode.SELECT)
+        self.commit_editing()
+        for arrow in list(self._arrows):
+            self._detach_arrow(arrow)
+        for box in list(self._boxes):
+            self._detach_box(box)
+        self.undo_stack.clear()
+        self._known_box_ids.clear()
+        self._next_box_number = 1
+
+    # Primitive changes, used by the commands.
+
+    def _new_box_id(self) -> str:
+        while True:
+            box_id = f"box-{self._next_box_number}"
+            self._next_box_number += 1
+            if box_id not in self._known_box_ids:
+                return box_id
+
+    def _insert_box(self, box: BoxItem, index: int | None = None) -> None:
+        self._boxes.insert(len(self._boxes) if index is None else index, box)
+        self._known_box_ids.add(box.box_id)
+        self.addItem(box)
+
+    def _detach_box(self, box: BoxItem) -> None:
+        assert not box.arrows, "detach a box's arrows before the box"
+        self._boxes.remove(box)
+        self.removeItem(box)
+
+    def _insert_arrow(self, arrow: ArrowItem, index: int | None = None) -> None:
+        self._arrows.insert(len(self._arrows) if index is None else index, arrow)
+        arrow.source.arrows.append(arrow)
+        arrow.target.arrows.append(arrow)
+        self.addItem(arrow)
+        arrow.update_path()
+        partner = arrow.reverse()
+        if partner is not None:
+            partner.update_path()
+
+    def _detach_arrow(self, arrow: ArrowItem) -> None:
+        arrow.source.arrows.remove(arrow)
+        arrow.target.arrows.remove(arrow)
+        self._arrows.remove(arrow)
+        self.removeItem(arrow)
+        partner = arrow.reverse()
+        if partner is not None:
+            partner.update_path()
 
     def box_at(self, pos: QPointF) -> BoxItem | None:
         return self._owner_at(pos, BoxItem)
@@ -195,6 +249,8 @@ class DiagramScene(QGraphicsScene):
                 self._start_pending_connection(source, event.scenePos())
                 event.accept()
                 return
+        if event.button() == Qt.LeftButton:
+            self._press_positions = {box: box.pos() for box in self._boxes}
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -216,6 +272,19 @@ class DiagramScene(QGraphicsScene):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        if event.button() == Qt.LeftButton and self._press_positions is not None:
+            self._record_drag(self._press_positions)
+            self._press_positions = None
+
+    def _record_drag(self, before: dict[BoxItem, QPointF]) -> None:
+        """Push one move for every box a mouse drag moved. They are already in place."""
+        moves = {
+            box: (old, box.pos())
+            for box, old in before.items()
+            if box.scene() is self and box.pos() != old
+        }
+        if moves:
+            self.push(MoveCommand(moves))
 
     def mouseDoubleClickEvent(self, event) -> None:
         if (

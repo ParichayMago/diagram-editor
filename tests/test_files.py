@@ -156,16 +156,17 @@ def test_edits_mark_the_window_modified_and_saving_clears_it(window, tmp_path):
     # Each kind of edit counts as a change; selecting does not.
     edits = [
         lambda: a.setSelected(True),
-        lambda: a.setPos(10, 10),
-        lambda: setattr(a, "name", "renamed"),
+        lambda: scene.move_boxes({a: QPointF(10, 10)}),
+        lambda: scene.rename(a, "renamed"),
         lambda: scene.add_arrow(a, b),
-        lambda: setattr(scene.arrows()[0], "text", "GET /x"),
+        lambda: scene.rename(scene.arrows()[0], "GET /x"),
         lambda: scene.remove_arrow(scene.arrows()[0]),
         lambda: scene.remove_box(b),
     ]
     expected = [False, True, True, True, True, True, True]
     for edit, should_modify in zip(edits, expected):
-        window.setWindowModified(False)
+        window.save()
+        assert not window.isWindowModified()
         edit()
         assert window.isWindowModified() == should_modify
 
